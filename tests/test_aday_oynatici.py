@@ -5,9 +5,11 @@
   (Gradio 6 konumu değerden ayrı tutar; yeni ses eski konumdan başlıyordu).
 """
 import json
+import re
 import shutil
 import subprocess
 import unittest
+import unittest.mock
 
 import app
 
@@ -114,6 +116,62 @@ class YeniSesBastanTests(unittest.TestCase):
         adaylar = [c for c in self.audios(True) if "sv-cand-audio" in (c["props"].get("elem_classes") or [])]
         self.assertEqual(len(adaylar), 4 * 11)
         self.assertTrue(all(c["id"] in deps for c in adaylar))
+
+
+class AyarlarTaramaIletisiTests(unittest.TestCase):
+    """Ayarlar'da donanım taraması sürerken ham "processing | 2.1s" yerine çevrilmiş kısa ileti (1.4.1 ilkesi)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.demo = app.build_app()
+        cls.comps = {c["id"]: c for c in cls.demo.config["components"]}
+        cls.status_ids = {c["id"] for c in cls.comps.values()
+                          if "sv-accel-status" in (c["props"].get("elem_classes") or [])}
+
+    def deps_to_status(self):
+        return [d for d in self.demo.config["dependencies"] if set(d["outputs"]) & self.status_ids]
+
+    def test_no_raw_progress_on_hardware_status(self):
+        self.assertEqual(len(self.status_ids), 11)  # dil başına bir durum kutusu
+        deps = self.deps_to_status()
+        self.assertTrue(deps)
+        for d in deps:
+            self.assertEqual(d["show_progress"], "hidden", d.get("id"))
+
+    def test_scanning_message_is_translated_and_skips_cached_scan(self):
+        msgs = {}
+        for d in self.deps_to_status():
+            if d["outputs"] != [next(iter(set(d["outputs"]) & self.status_ids))] or d["queue"]:
+                continue
+            fn = self.demo.fns[d["id"]].fn
+            with unittest.mock.patch.dict(app._accel, {"busy": False, "scan": None}):
+                msgs.setdefault(d["outputs"][0], set()).add(fn())
+            with unittest.mock.patch.dict(app._accel, {"busy": True, "scan": None}):
+                self.assertEqual(fn(), app.gr.update())  # kurulum sürerken durum iletisine dokunulmaz
+        self.assertEqual(len(msgs), 11)  # her dil sayfasında Ayarlar girişi + Yeniden tara
+        beklenen = {app.t("Donanım taranıyor…", lang) for lang in app.i18n.LANGUAGES}
+        self.assertEqual(set().union(*msgs.values()), beklenen)
+        # Önbellekte tarama varken Ayarlar'a girmek iletiyi yanıp söndürmez; "Yeniden tara" her zaman gösterir.
+        girisler = [self.demo.fns[d["id"]].fn for d in self.deps_to_status()
+                    if not d["queue"] and len(d["outputs"]) == 1]
+        with unittest.mock.patch.dict(app._accel, {"busy": False, "scan": ("hw", "info", "plan")}):
+            sonuclar = [f() for f in girisler]
+        self.assertIn(app.gr.update(), sonuclar)
+        self.assertIn(app.t("Donanım taranıyor…"), sonuclar)
+
+
+class OkunabilirYaziTests(unittest.TestCase):
+    """Kategori etiketi ve "by HamaratLabs" imzası en az 12 px (0.75rem, kök 16 px)."""
+
+    def font_rem(self, secici):
+        m = re.search(r"(?m)^" + re.escape(secici) + r"\s*\{[^}]*?font-size:\s*([\d.]+)rem", app._CSS)
+        if m is None:
+            self.fail(secici)
+        return float(m.group(1))
+
+    def test_small_labels_are_at_least_12px(self):
+        for secici in (".sv-cat", ".sv-sig", ".sv-brand-lg .sv-sig"):
+            self.assertGreaterEqual(self.font_rem(secici) * 16, 12, secici)
 
 
 if __name__ == "__main__":

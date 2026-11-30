@@ -1418,11 +1418,11 @@ html, body, gradio-app { background: var(--sv-cream) !important; }
 .sv-brand-lg { gap: 12px; margin-bottom: 30px; font-size: 1.2rem; text-align: start; }
 .sv-brand-lg .sv-logo { width: 46px; height: 46px; border-radius: 15px; }
 .sv-brand-lg .sv-logo .sv-ic { width: 22px; height: 22px; }
-.sv-brand-lg .sv-sig { font-size: .74rem; }
-/* Ürün adı + altında küçük "by HamaratLabs" imzası (ürün markasını bastırmaz). */
+.sv-brand-lg .sv-sig { font-size: .8rem; }
+/* Ürün adı + altında küçük "by HamaratLabs" imzası (ürün markasını bastırmaz). 1.4.3: en az 12 px. */
 .sv-brand-text { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px;
   line-height: 1.1; }
-.sv-sig { font-size: .68rem; font-weight: 500; letter-spacing: .01em; text-transform: none;
+.sv-sig { font-size: .75rem; font-weight: 500; letter-spacing: .01em; text-transform: none;
   color: var(--sv-muted); white-space: nowrap; }
 .sv-sig-mark { font-weight: 650; color: var(--sv-ink-2); }
 .sv-foot-sig { color: var(--sv-ink-2); }
@@ -1746,7 +1746,7 @@ body.sv-rtl textarea, body.sv-rtl input[type="text"] { unicode-bidi: plaintext; 
   box-shadow: 0 0 0 1px var(--sv-ink), 0 14px 30px -20px rgba(23,19,15,.6) !important; }
 .sv-vmeta h4 { margin: 6px 0 2px; font-size: .98rem; font-weight: 650; letter-spacing: -0.01em; color: var(--sv-ink); }
 .sv-vmeta p { margin: 0; font-size: .8rem; line-height: 1.45; color: var(--sv-muted); }
-.sv-cat { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: .68rem; font-weight: 650;
+.sv-cat { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: .75rem; font-weight: 650;
   letter-spacing: .02em; color: #B4432A; background: #FFF3EE; border: 1px solid rgba(242,92,59,.25); }
 .sv-vcard-actions, .sv-cand-actions, .sv-templates, .sv-confirm { flex-wrap: wrap !important; gap: 6px !important;
   align-items: center !important; }
@@ -2830,12 +2830,14 @@ def _build_page(demo, lang):
                 queue = _queue_tab(lang, lib)
 
             with gr.Tab(t("Ayarlar"), id="ayarlar", elem_id="sv-tab-ayarlar"):
-                accel_refresh, accel_out, update_check = _settings_tab()
+                accel_refresh, accel_out, update_check, accel_scanning = _settings_tab()
 
         # Sağ üst girişler: görünüm değişir (sekme), Ayarlar açılınca donanım taraması (~3 sn) yapılır.
         queue_btn.click(lambda: gr.Tabs(selected="kuyruk"), outputs=tabs, queue=False, show_progress="hidden")
         settings_btn.click(lambda: gr.Tabs(selected="ayarlar"), outputs=tabs, queue=False,
-                           show_progress="hidden").then(accel_refresh, outputs=accel_out, show_progress="minimal")
+                           show_progress="hidden").then(
+            accel_scanning, outputs=accel_out[0], queue=False, show_progress="hidden").then(
+            accel_refresh, outputs=accel_out, show_progress="hidden")
         settings_btn.click(guncelleme.ayar_acik_mi, outputs=update_check, queue=False, show_progress="hidden")
         _queue_wiring(demo, lang, queue, queue_btn, banner, banner_html, banner_go, banner_show, tabs)
 
@@ -3632,8 +3634,19 @@ def _settings_tab():
     install_out = [result, log_box, install, rollback, status, need]
     install.click(enable_gpu, outputs=install_out, concurrency_limit=1, show_progress="hidden")
     rollback.click(back_to_cpu, outputs=install_out, concurrency_limit=1, show_progress="hidden")
-    rescan.click(lambda: _accel_refresh(force=True), outputs=refresh_out, show_progress="minimal")
-    return lambda: _accel_refresh(), refresh_out, update_check
+    scanning_msg = t("Donanım taranıyor…")
+
+    def scanning(force=False):
+        # Tarama (~3 sn) sürerken Gradio'nun ham "processing | 2.1s" sayacı yerine (1.4.1 ilkesi: ham
+        # ilerleme satırı gösterilmez) kısa, çevrilmiş bir durum. Önbellekteki tarama anında döner (ileti
+        # yanıp sönmesin); kurulum sürerken durum iletisine dokunulmaz.
+        if _accel["busy"] or (not force and _accel["scan"] is not None):
+            return gr.update()
+        return scanning_msg
+
+    rescan.click(lambda: scanning(force=True), outputs=status, queue=False, show_progress="hidden").then(
+        lambda: _accel_refresh(force=True), outputs=refresh_out, show_progress="hidden")
+    return lambda: _accel_refresh(), refresh_out, update_check, scanning
 
 
 # --- Üretim kuyruğu: akşam sıraya koy, sabah sonuçları gör ------------------------------

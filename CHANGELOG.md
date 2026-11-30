@@ -5,6 +5,8 @@
 - Aynı anda tek ses çalar: bir ses çalarken başka bir oynatıcıda oynata basınca önceki ses duraklar. Ses Oluştur'daki 4 aday, Ses Kütüphanesi'ndeki örnekler, üretilen ve efektli ses, Ses Klonlama, Hızlı Mod ve kuyruk oynatıcıları için geçerli.
 - Yeni ses baştan çalar: bir adayı yarıya kadar dinleyip adayları yeniden ürettiğinizde yeni ses artık eski yerden değil, baştan başlıyor. Ses Kütüphanesi ve Ses Klonlama'da yeniden üretilen ses için de aynı.
 - Küçük pencerede düzen: 900-1100 px genişliğindeki pencerede sayfa artık pencereyi kullanıyor (önce iki yanda boşluk kalıp sütunlar daralıyordu). "Üret" ve "Kuyruğa ekle" yanındaki açıklama yazısı sıkışıp düğmenin altına girmiyor; dar pencerede düğmelerin üstüne geçer. Ses Klonlama ve Dosya yükle'de kaydın metni kutusu daralmıyor, "Otomatik yazıya dök" gerekirse altına geçer. Kapalı "Efekt ayarları" ve "Gelişmiş" kutularındaki ok simgesi kenardan taşmıyor (Windows'ta yatay kaydırma çubuğu açabiliyordu).
+- Ses kartlarındaki kategori etiketleri ve "by HamaratLabs" imzası biraz büyüdü (en az 12 px), daha kolay okunuyor.
+- Ayarlar: donanım taranırken artık "processing | 2.1s" gibi ham bir satır görünmüyor; yerine arayüz dilinde kısa "Donanım taranıyor…" iletisi çıkıyor ("Yeniden tara" dahil).
 
 ## 1.4.2 (2026-11-12)
 
