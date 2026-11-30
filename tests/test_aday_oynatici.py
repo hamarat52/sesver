@@ -61,7 +61,9 @@ console.log(JSON.stringify(out));
         self.assertTrue(out["sarmal"])
 
     def test_page_script_includes_it(self):
-        self.assertIn(app._TEK_OYNATICI_JS, app._JS)
+        # Her dil sayfasının açılış betiğinde (demo.load js); ortak _JS'e eklenmez.
+        for lang in app.i18n.LANGUAGES:
+            self.assertIn(app._TEK_OYNATICI_JS, app._page_js(lang), lang)
 
 
 class YeniSesBastanTests(unittest.TestCase):

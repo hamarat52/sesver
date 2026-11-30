@@ -2223,6 +2223,7 @@ _MIC_JS = """
 # efektli ses, örnekler, klon, Hızlı Mod, kuyruk). Gradio'nun dalga oynatıcısı <audio> öğesini sayfaya
 # eklemeden kullanır; onun "play" olayı belgeye ulaşmaz. Bu yüzden play() sarılır; sayfadaki öğeler için
 # belge düzeyinde "play" de dinlenir. Duraklatılan öğe kendi oynatıcısında "duraklat" durumuna geçer.
+# Her dil sayfasının açılış betiğinde (_page_js) çalışır.
 _TEK_OYNATICI_JS = """
     (() => {
         const proto = HTMLMediaElement.prototype;
@@ -2262,8 +2263,7 @@ _JS = """() => {
     new MutationObserver(sweep).observe(document.body, { childList: true, subtree: true, characterData: true });
     setInterval(sweep, 150);
 %s
-%s
-}""" % (json.dumps(_HAM_ILERLEME), _MIC_JS, _TEK_OYNATICI_JS)
+}""" % (json.dumps(_HAM_ILERLEME), _MIC_JS)
 
 
 def _frame_bar(chips):
@@ -2700,8 +2700,8 @@ _GRADIO_LOCALES = {"zh": "zh-CN"}  # Gradio'nun kendi (yerleşik) metinleri içi
 
 
 def _page_js(lang):
-    """Sayfa açılışında: <html lang>, RTL sınıfı, sekme başlığı ve Gradio'nun kendi
-    yerleşik metinlerinin (ör. ses bileşenindeki "Drop Audio Here") dili."""
+    """Sayfa açılışında: <html lang>, RTL sınıfı, sekme başlığı, Gradio'nun kendi
+    yerleşik metinlerinin (ör. ses bileşenindeki "Drop Audio Here") dili ve tek oynatıcı kuralı."""
     import json
     return f"""() => {{
     const lang = {json.dumps(lang)}, glang = {json.dumps(_GRADIO_LOCALES.get(lang, lang))};
@@ -2712,6 +2712,7 @@ def _page_js(lang):
         .concat([...document.querySelectorAll('script[src],link[href]')].map((e) => e.src || e.href));
     const core = urls.find((u) => /\\/assets\\/core-[^/]*\\.js/.test(u));
     if (core) import(core).then((m) => m.changeLocale && m.changeLocale(glang)).catch(() => {{}});
+{_TEK_OYNATICI_JS}
 }}"""
 
 
