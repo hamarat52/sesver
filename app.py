@@ -1333,6 +1333,9 @@ html, body, gradio-app { background: var(--sv-cream) !important; }
 .gradio-container > * { position: relative; z-index: 1; }
 .gradio-container .main, .gradio-container .wrap.main { gap: 0 !important; }
 .gradio-container .main.fillable { padding-left: 0 !important; padding-right: 0 !important; }
+/* Gradio içeriği 768-1279 px pencerede 768 / 1024 px'e sabitliyordu: 900-1024 px pencerede iki yanda
+   ~60-120 px boşluk kalıp sütunlar daralıyordu (1.4.3). İçerik kapsayıcının (en çok 1120 px) tamamını kullanır. */
+.gradio-container .main.fillable { max-width: 100% !important; }
 /* Not: Gradio @media içindeki seçicilere ".contain" ön eki ekler; kapsayıcı
    düzeyindeki boşluklar bu yüzden medya sorgusu yerine clamp() ile ayarlanır. */
 .sv-ic { width: 18px; height: 18px; flex: none; }
@@ -1603,9 +1606,13 @@ body.sv-rtl textarea, body.sv-rtl input[type="text"] { unicode-bidi: plaintext; 
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 #preview-box em { font-style: normal; color: var(--sv-ink-2); }
 
-/* Alt eylem çubuğu */
-.sv-actionbar { align-items: center !important; justify-content: space-between; flex-wrap: nowrap !important;
-  padding-top: 18px; border-top: 1px solid var(--sv-line); gap: 16px !important; }
+/* Alt eylem çubuğu. Dar panelde (pencere ~1100 px altı) ipucu iki düğmenin yanında tek kelimelik sütuna
+   sıkışıp "Kuyruğa ekle"nin altına giriyordu (1.4.3): ipucu + iki düğmeli çubuk 500 px'ten darsa ipucu
+   tam satır olur, düğmeler alt satırda yan yana kalır. Geniş panelde (varsayılan pencere) görünüm değişmez. */
+.sv-actionbar { align-items: center !important; justify-content: flex-end; flex-wrap: wrap !important;
+  padding-top: 18px; border-top: 1px solid var(--sv-line); gap: 16px !important; row-gap: 12px !important; }
+.sv-actionbar > :first-child { flex: 1 1 0% !important; min-width: 0 !important; max-width: 100%; }
+.sv-actionbar > :first-child:nth-last-child(3) { flex-basis: calc((500px - 100%) * 999) !important; }
 .sv-hint { font-size: .82rem; line-height: 1.45; color: var(--sv-muted); }
 .sv-hint b { color: var(--sv-ink-2); font-weight: 600; }
 
@@ -1643,6 +1650,10 @@ body.sv-rtl textarea, body.sv-rtl input[type="text"] { unicode-bidi: plaintext; 
 .sv-ic-undo { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M9 14 4 9l5-5'/><path d='M4 9h10.5a5.5 5.5 0 0 1 0 11H11'/></svg>"); }
 .sv-ic-refresh { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 11a8 8 0 0 0-14.5-4.5L4 8m0-4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16m0 4v-4h-4'/></svg>"); }
 .sv-transcribe-row { align-items: flex-end !important; }
+/* Dar panelde metin kutusu "Otomatik yazıya dök"ün yanında ~160 px'e sıkışıyordu (1.4.3): satır 480 px'ten
+   darsa kutu tam satır, düğme altında. */
+.sv-transcribe-row { flex-wrap: wrap !important; row-gap: 10px !important; }
+.sv-transcribe-row > :first-child { flex-basis: calc((480px - 100%) * 999) !important; max-width: 100%; }
 
 /* --- Sonuç kartı --------------------------------------------------- */
 .sv-status { padding: 13px 15px 13px 40px !important; border-radius: 14px !important; position: relative;
@@ -1770,6 +1781,8 @@ body.sv-rtl textarea, body.sv-rtl input[type="text"] { unicode-bidi: plaintext; 
 .sv-acc { border: 1px solid var(--sv-line) !important; border-radius: 16px !important; background: var(--sv-soft) !important;
   padding: 10px 14px !important; }
 .sv-acc > button, .sv-acc .label-wrap { font-size: .86rem !important; font-weight: 600 !important; color: var(--sv-ink-2) !important; }
+/* Kapalı akordeonda döndürülmüş ▼ simgesi kenardan ~5 px taşıyor, Windows'ta yatay kaydırma çubuğu açıyordu. */
+.sv-acc .label-wrap { padding-inline-end: 6px !important; }
 /* Adaylar: tek sütun liste. Her kart: başlık (aday · seed · süre), sade oynatıcı (oynat/duraklat +
    dalga + süre; ses, hız, atla düğmeleri yok) ve altta seed kutusu + Yeniden üret + Bunu seç.
    ~400-550 px panelde ve dar pencerede taşma/kaydırma çubuğu olmasın diye her şey min-width: 0. */
@@ -2206,6 +2219,34 @@ _MIC_JS = """
         }, 400);
     })();
 """
+# Tek oynatıcı (1.4.3): bir ses çalmaya başlayınca sayfada çalan öteki ses duraklar (adaylar, üretilen ve
+# efektli ses, örnekler, klon, Hızlı Mod, kuyruk). Gradio'nun dalga oynatıcısı <audio> öğesini sayfaya
+# eklemeden kullanır; onun "play" olayı belgeye ulaşmaz. Bu yüzden play() sarılır; sayfadaki öğeler için
+# belge düzeyinde "play" de dinlenir. Duraklatılan öğe kendi oynatıcısında "duraklat" durumuna geçer.
+_TEK_OYNATICI_JS = """
+    (() => {
+        const proto = HTMLMediaElement.prototype;
+        if (proto.__svTek) return;
+        proto.__svTek = true;
+        const calan = new Set();
+        function tek(el) {
+            calan.forEach((o) => {
+                if (o === el) return;
+                calan.delete(o);
+                if (!o.paused) o.pause();
+            });
+            calan.add(el);
+        }
+        const play = proto.play;
+        proto.play = function () {
+            tek(this);
+            return play.apply(this, arguments);
+        };
+        document.addEventListener('play', (ev) => {
+            if (ev.target instanceof HTMLMediaElement) tek(ev.target);
+        }, true);
+    })();
+"""
 _JS = """() => {
     document.querySelectorAll('.dark').forEach((el) => el.classList.remove('dark'));
     const raw = new RegExp(%s);
@@ -2221,7 +2262,8 @@ _JS = """() => {
     new MutationObserver(sweep).observe(document.body, { childList: true, subtree: true, characterData: true });
     setInterval(sweep, 150);
 %s
-}""" % (json.dumps(_HAM_ILERLEME), _MIC_JS)
+%s
+}""" % (json.dumps(_HAM_ILERLEME), _MIC_JS, _TEK_OYNATICI_JS)
 
 
 def _frame_bar(chips):
@@ -2729,8 +2771,24 @@ def _guncelleme_bildirimi(lang):
     return goster
 
 
+def _bastan_baslat(demo, onceki):
+    """Yeni ses baştan çalar (1.4.3): sayfadaki her çıktı oynatıcısının (etkileşimsiz gr.Audio) değeri
+    değişince konumu 0'a çekilir.
+
+    Gradio 6'da oynatıcı konumu (playback_position) değerden ayrı tutulur ve yeni ses yüklenince o
+    konuma atlar: aday 3 yarıya kadar dinlenip adaylar yeniden üretilince yeni ses de yarıdan başlıyordu.
+    ``onceki``: bu sayfa kurulmadan önceki blok kimlikleri (yalnız bu sayfanın oynatıcıları bağlanır).
+    """
+    for blok in list(demo.blocks.values()):
+        if blok._id in onceki or not isinstance(blok, gr.Audio) or blok.interactive is not False:
+            continue
+        blok.change(lambda: gr.update(playback_position=0), outputs=blok, queue=False,
+                    show_progress="hidden", api_visibility="private")
+
+
 def _build_page(demo, lang):
     """Bir dilin tam sayfası; tüm metinler kurulurken o dilde üretilir."""
+    onceki = set(demo.blocks)
     with i18n.use(lang):
         # Açılış ekranı: sabit katman (akışta yer kaplamaz); uygulama açılışı başına bir kez oynar.
         _html(_splash(), js_on_load=SPLASH_JS, elem_classes=["sv-splash-host"])
@@ -2787,6 +2845,7 @@ def _build_page(demo, lang):
         _html(_footer())
         demo.load(None, js=_page_js(lang))
         demo.load(_remember_language(lang), queue=False, show_progress="hidden")
+        _bastan_baslat(demo, onceki)
 
 
 def build_app():
