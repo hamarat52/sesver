@@ -1,5 +1,11 @@
 # Değişiklikler
 
+## 1.4.3 (2026-11-30)
+
+- Aynı anda tek ses çalar: bir ses çalarken başka bir oynatıcıda oynata basınca önceki ses duraklar. Ses Oluştur'daki 4 aday, Ses Kütüphanesi'ndeki örnekler, üretilen ve efektli ses, Ses Klonlama, Hızlı Mod ve kuyruk oynatıcıları için geçerli.
+- Yeni ses baştan çalar: bir adayı yarıya kadar dinleyip adayları yeniden ürettiğinizde yeni ses artık eski yerden değil, baştan başlıyor. Ses Kütüphanesi ve Ses Klonlama'da yeniden üretilen ses için de aynı.
+- Küçük pencerede düzen: 900-1100 px genişliğindeki pencerede sayfa artık pencereyi kullanıyor (önce iki yanda boşluk kalıp sütunlar daralıyordu). "Üret" ve "Kuyruğa ekle" yanındaki açıklama yazısı sıkışıp düğmenin altına girmiyor; dar pencerede düğmelerin üstüne geçer. Ses Klonlama ve Dosya yükle'de kaydın metni kutusu daralmıyor, "Otomatik yazıya dök" gerekirse altına geçer. Kapalı "Efekt ayarları" ve "Gelişmiş" kutularındaki ok simgesi kenardan taşmıyor (Windows'ta yatay kaydırma çubuğu açabiliyordu).
+
 ## 1.4.2 (2026-11-12)
 
 - Ses Oluştur → Dosya yükle'de artık mikrofonla doğrudan kayıt alabilirsiniz: dosya kutusunun altındaki **Mikrofonla kaydedin** bölümünde **Kaydet**'e basıp konuşun, **Durdur**'a basın. Kayıt sürerken süre 8–20 sn kuralına göre gösterilir (kısa / uygun / 20 sn'yi geçti); kaydı dinleyip beğenmezseniz silip yeniden alabilirsiniz.
