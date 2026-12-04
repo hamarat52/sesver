@@ -992,6 +992,84 @@ def save_uploaded_and_clean_ui(prepared, text, name, aciklama, kategori, consent
     return (*sonuc, None, None, None, None, None)
 
 
+# --- Ses Klonlama: referansı kütüphaneye kaydet (1.4.4) ----------------------
+# Kaydedilen, klonun üretilmiş çıktısı DEĞİL Ses Klonlama'daki referans kayıt ve metnidir (klondan klon
+# kaliteyi düşürür). Kurallar Dosya yükle ile aynıdır: aynı hazırlık (audio_prep: çözme, mono 16-bit,
+# sessizlik kırpma), aynı 8–20 sn sınırı, izin kutucuğu, boş olmayan metin ve sonunda aynı save_uploaded_ui.
+# Referans klon için 1–30 sn geçerli kalır; kütüphane sınırı dışındaysa ileti nedenini ve ne yapılacağını
+# söyler, 20 sn üstünde kullanılacak aralık seçilir. Hazırlık kopyaları SesVer'in geçici klasöründedir
+# (gecici.py); kaydedince ekrandaki referans silinmez, sekmedeki çalışma (metin, referans, üretilen ses) kalır.
+def _clone_lib_short_msg(sec):
+    return t("Referans kayıt {sec} sn (sessizlik kırpıldı). Kütüphane için en az 8 sn gerekir. Klonlamak için "
+             "bu kayıt yine kullanılabilir; kaydetmek için 1. adımda 8–20 saniyelik bir kayıt yükleyin ya da "
+             "kaydedin.", sec=f"{sec:.1f}")
+
+
+def clone_lib_check_ui(reference):
+    """Referans değişti (yükleme, mikrofon, temizleme): kütüphane için hazırla ve süreyi söyle.
+
+    Hata penceresi açmaz: kayıt kütüphaneye uygun değilse bile klonlama sürer; ileti kaydetme alanında
+    durur. Dönüş: tam kopya, kaydedilecek kopya, aralık önizlemesi, ileti, aralık grubu, başlangıç,
+    bitiş, aralık iletisi, uzun mu, aralığın metni, Ses Kütüphanesi'ne git satırı."""
+    gizli = gr.update(visible=False)
+    if not reference:
+        return (None, None, None, t("Önce bir referans ses yükleyin."), gizli, gr.update(), gr.update(), "",
+                False, "", gizli)
+    gecici.dokun(reference)
+    try:
+        info = audio_prep.analyze(reference)
+    except audio_prep.PrepError as exc:
+        return (None, None, None, f"⚠️ {escape(tr_message(str(exc)))}", gizli, gr.update(), gr.update(), "",
+                False, "", gizli)
+    hedef = gecici.hazirlik_klasoru()
+    dur = info["duration"]
+    full = str(audio_prep.write_wav(info["audio"], info["sr"], hedef / f"yukleme-{uuid4().hex}-tam.wav"))
+    long_ = dur > audio_prep.MAX_SECONDS
+    if long_:
+        prepared = str(audio_prep.write_wav(audio_prep.cut(info["audio"], info["sr"], 0, audio_prep.MAX_SECONDS),
+                                            info["sr"], hedef / f"yukleme-{uuid4().hex}.wav"))
+        lines = [t("Referans kayıt {sec} sn (sessizlik kırpıldı). Kütüphanede en fazla 20 sn kullanılır: "
+                   "aşağıdan 8–20 saniyelik aralığı seçin ve o aralığın metnini yazın.", sec=f"{dur:.1f}")]
+    elif dur < audio_prep.MIN_SECONDS:
+        prepared = full
+        lines = [_clone_lib_short_msg(dur)]
+    else:
+        prepared = full
+        lines = [t("Referans kayıt {sec} sn (sessizlik kırpıldı): kütüphaneye kaydedilebilir.", sec=f"{dur:.1f}")]
+    lines += [f"⚠️ {escape(tr_message(w))}" for w in audio_prep.level_warnings(info["audio"])]
+    return (full, prepared, prepared if long_ else None, "  \n".join(lines), gr.update(visible=long_),
+            gr.update(maximum=round(dur, 1), value=0),
+            gr.update(maximum=round(dur, 1), value=round(min(dur, audio_prep.MAX_SECONDS), 1)), "", long_, "",
+            gizli)
+
+
+def save_clone_ref_ui(prepared, prompt_text, range_text, long_, name, aciklama, kategori, consent):
+    """Ses Klonlama'daki referansı (20 sn üstündeyse seçilen aralığı) Seslerim'e kaydeder.
+
+    Metin: kayıt 8–20 sn ise 2. adımdaki referans metni, aralık seçildiyse o aralığın metni. Sekme
+    değişmez; ses Seslerim'e eklenip Ses Kütüphanesi'nde seçili olur."""
+    if not consent:
+        raise gr.Error(t("Kaydetmek için izin kutucuğunu işaretleyin."))
+    if not prepared or not Path(prepared).is_file():
+        raise gr.Error(t("Önce bir referans ses yükleyin."))
+    text = range_text if long_ else prompt_text
+    if not (text or "").strip():
+        if long_:
+            raise gr.Error(t("Kütüphaneye kaydetmek için seçilen aralığın metni gerekli: yazın ya da Otomatik "
+                             "yazıya dök'e basın. Devam kipi bu metinle çalışır."))
+        raise gr.Error(t("Kütüphaneye kaydetmek için referans sesin metni gerekli: 2. adımda yazın ya da "
+                         "Otomatik yazıya dök'e basın. Devam kipi bu metinle çalışır."))
+    gecici.dokun(prepared)
+    dur = sf.info(prepared).duration
+    if dur < audio_prep.MIN_SECONDS - 0.05:
+        raise gr.Error(_clone_lib_short_msg(dur))
+    voices, voice_id, _sekme, _ileti = save_uploaded_ui(prepared, text, name, aciklama, kategori, consent)
+    ad = (vlib.get_voice(voice_id) or {}).get("ad") or name
+    return (voices, voice_id, t("Kaydedildi: **{ad}**. Ses artık Ses Kütüphanesi'nde, Seslerim'de seçili. Bu "
+                                "sekmedeki metin, referans ve üretilen ses yerinde duruyor.", ad=escape(ad)),
+            gr.update(visible=True))
+
+
 # --- Ses oluştur: mikrofonla kaydet ------------------------------------------
 # Kayıt pencerede/tarayıcıda alınır; Gradio kaydedicisi WAV'a çevirip yalnız bu bilgisayardaki sunucuya
 # (127.0.0.1) gönderir. Sonrası dosya yüklemeyle AYNI: upload_analyze_ui (çöz, mono 16-bit, sessizlik
@@ -2817,7 +2895,7 @@ def _build_page(demo, lang):
                 demo.load(**rebuild_args)
 
             with gr.Tab(t("Ses Klonlama"), id="klon"):
-                _clone_tab()
+                _clone_tab(lib, tabs)
 
             with gr.Tab(t("Hızlı Mod"), id="hizli") as fast:
                 fast_refresh = _fast_tab()
@@ -2873,8 +2951,8 @@ def build_app():
     return demo.queue(default_concurrency_limit=1, max_size=8)
 
 
-def _clone_tab():
-    """Ses Klonlama sekmesi (referans ses + isteğe bağlı metni + yeni metin)."""
+def _clone_tab(lib, tabs):
+    """Ses Klonlama sekmesi (referans ses + isteğe bağlı metni + yeni metin; referansı kütüphaneye kaydetme)."""
     with gr.Row(equal_height=False, elem_classes=["sv-grid"]):
         with gr.Column(scale=7, min_width=340, elem_classes=["sv-frame"]):
             _html(
@@ -2935,6 +3013,42 @@ def _clone_tab():
                         t("Klonla ve Üret"), variant="primary", scale=0, min_width=190,
                         elem_classes=["sv-btn", "sv-btn-primary"],
                     )
+                # 1.4.4: referansı Seslerim'e kaydetme (Dosya yükle'nin kuralları; bkz. clone_lib_check_ui).
+                _html('<div class="sv-divider"></div>')
+                with gr.Accordion(t("Bu referansı Ses Kütüphanesi'ne kaydet"), open=False,
+                                  elem_classes=["sv-acc", "sv-clone-lib"]):
+                    gr.Markdown(t("Referans kayıt ve metni Seslerim'e kaydedilir; sonra Ses Kütüphanesi'nden "
+                                  "seçip tekrar kullanırsınız. Üretilen ses değil, referans kayıt saklanır. "
+                                  "Kütüphane için kayıt 8–20 saniye olmalı."), elem_classes=["sv-fine-md"])
+                    cl_info = gr.Markdown(t("Önce bir referans ses yükleyin."), elem_classes=["sv-fine-md"])
+                    with gr.Column(visible=False) as cl_range:
+                        with gr.Row(elem_classes=["sv-sliders"]):
+                            cl_start = gr.Slider(0, 20, value=0, step=0.1, label=t("Başlangıç (sn)"), min_width=200)
+                            cl_end = gr.Slider(0, 20, value=20, step=0.1, label=t("Bitiş (sn)"), min_width=200)
+                        cl_range_md = gr.Markdown("", elem_classes=["sv-fine-md"])
+                        cl_preview = gr.Audio(label=t("Hazırlanan kayıt (mono, 16-bit)"), type="filepath",
+                                              interactive=False, buttons=[], elem_classes=["sv-audio"])
+                        with gr.Row(elem_classes=["sv-transcribe-row"]):
+                            cl_text = gr.Textbox(label=t("Seçilen aralığın metni (gerekli)"), lines=2, scale=4,
+                                                 placeholder=t("Kayıtta tam olarak ne söylendiği…"))
+                            cl_transcribe = gr.Button(t("Otomatik yazıya dök"), scale=1, min_width=200,
+                                                      elem_classes=["sv-btn", "sv-btn-soft"])
+                        cl_transcribe_md = gr.Markdown("", elem_classes=["sv-fine-md"])
+                    cl_name = gr.Textbox(label=t("Ses adı"), max_length=60)
+                    cl_desc = gr.Textbox(label=t("Kısa açıklama (isteğe bağlı)"), max_length=160)
+                    cl_cat = gr.Textbox(label=t("Kategori"), value=t("Kişisel"), max_length=40)
+                    cl_consent = gr.Checkbox(label=t("Bu ses bana ait ya da sahibinden açık izin aldım."),
+                                             value=False, elem_classes=["sv-consent"])
+                    with gr.Row(elem_classes=["sv-actionbar"]):
+                        _html('<div class="sv-hint">' + t("<b>İzin kutucuğu zorunlu.</b><br>"
+                                                          "İşaretlenmeden kaydedilemez.") + "</div>")
+                        cl_save = gr.Button(t("Kaydet"), variant="primary", interactive=False, scale=0,
+                                            min_width=170, elem_classes=["sv-btn", "sv-btn-primary"])
+                    cl_msg = gr.Markdown("", elem_classes=["sv-fine-md"])
+                    with gr.Row(visible=False) as cl_go:
+                        gr.Button(t("Ses Kütüphanesi'ne git"), size="sm", scale=0, min_width=0,
+                                  elem_classes=["sv-btn", "sv-mini"]).click(
+                            lambda: gr.Tabs(selected="lib"), outputs=tabs, queue=False, show_progress="hidden")
         with gr.Column(scale=5, min_width=300, elem_classes=["sv-side"]):
             with gr.Column(elem_classes=["sv-card"]):
                 _head(*_result_head())
@@ -2966,6 +3080,27 @@ def _clone_tab():
     c_queue_add.click(_in_lang(kuyruga_ekle_klon_ui, i18n.get_lang()),
                       inputs=[c_text, c_reference, c_emotion, c_prompt_text], outputs=c_status, show_progress="hidden",
                       concurrency_limit=None, concurrency_id="sv-kuyruk-islem")
+
+    # Kütüphaneye kaydetme: referans her değiştiğinde (dosya yükleme, mikrofon kaydı bitti, temizleme) yeniden
+    # hazırlanır. .change değil: girdi oynatıcısına değer-değişti olayı bağlanmaz (bkz. _bastan_baslat).
+    cl_full = gr.State(None)
+    cl_prepared = gr.State(None)
+    cl_long = gr.State(False)
+    for olay in (c_reference.upload, c_reference.stop_recording, c_reference.clear):
+        olay(clone_lib_check_ui, inputs=c_reference,
+             outputs=[cl_full, cl_prepared, cl_preview, cl_info, cl_range, cl_start, cl_end, cl_range_md,
+                      cl_long, cl_text, cl_go],
+             show_progress="hidden", api_visibility="private")
+    for slider in (cl_start, cl_end):
+        slider.release(upload_cut_ui, inputs=[cl_full, cl_start, cl_end],
+                       outputs=[cl_prepared, cl_preview, cl_range_md], api_visibility="private")
+    cl_transcribe.click(upload_transcribe_ui, inputs=cl_prepared, outputs=[cl_text, cl_transcribe_md],
+                        concurrency_limit=1, show_progress="full", api_visibility="private")
+    cl_consent.change(lambda v: gr.update(interactive=bool(v)), inputs=cl_consent, outputs=cl_save, queue=False)
+    cl_save.click(save_clone_ref_ui,
+                  inputs=[cl_prepared, c_prompt_text, cl_text, cl_long, cl_name, cl_desc, cl_cat, cl_consent],
+                  outputs=[lib.voices, lib.selected, cl_msg, cl_go], api_visibility="private").success(
+        select_voice_ui, inputs=[lib.selected, lib.emotion, lib.text], outputs=lib.select_outputs)
 
 
 # --- ⚡ Hızlı Mod (EMA Lightning) -----------------------------------------------
