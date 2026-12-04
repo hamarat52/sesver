@@ -177,7 +177,8 @@ class CloneLibraryUiTests(unittest.TestCase):
         cls.demo = _demo()
 
     def _fns(self, fn):
-        return [f for f in self.demo.fns.values() if f.fn is fn]
+        # 1.4.4 tur 2: "Kaydedildi" iletisi bildirim balonuna gider; işleyici _iletiyi_bildir ile sarılıdır.
+        return [f for f in self.demo.fns.values() if getattr(f.fn, "__wrapped__", f.fn) is fn]
 
     def test_each_page_has_the_save_area(self):
         n = len(i18n.LANGUAGES)
@@ -193,13 +194,20 @@ class CloneLibraryUiTests(unittest.TestCase):
             self.assertEqual(type(f.inputs[0]).__name__, "Audio")
             self.assertIn("sv-mic-ref", f.inputs[0].elem_classes)  # Ses Klonlama referansı (dosya + mikrofon)
 
-    def test_accordion_label_translated(self):
+    def test_save_area_always_visible(self):
+        # 1.4.4 tur 2: kapalı akordeon değil, her zaman görünen bölüm (gizlenen/katlanan bölüm yok).
         acc = [b for b in self.demo.blocks.values() if type(b).__name__ == "Accordion"
                and "sv-clone-lib" in (b.elem_classes or [])]
-        self.assertEqual(len(acc), len(i18n.LANGUAGES))
-        etiketler = {b.label for b in acc}
-        self.assertEqual(len(etiketler), len(i18n.LANGUAGES))  # her dil kendi metniyle
-        self.assertTrue(all(not b.open for b in acc))         # kapalı başlar: klon akışı aynı kalır
+        self.assertEqual(acc, [])
+        bolum = [b for b in self.demo.blocks.values() if type(b).__name__ == "Column"
+                 and "sv-clone-lib" in (b.elem_classes or [])]
+        self.assertEqual(len(bolum), len(i18n.LANGUAGES))
+        self.assertTrue(all(b.visible is not False for b in bolum))
+        # Kaydet düğmesi kaydetme simgesiyle (oynat ▶ değil).
+        kaydet = [b for b in self.demo.blocks.values() if type(b).__name__ == "Button"
+                  and "sv-ic-save" in (b.elem_classes or [])]
+        self.assertGreaterEqual(len(kaydet), len(i18n.LANGUAGES))
+        self.assertIn(".sv-btn.sv-ic-save { --ic:", app._CSS)
 
     def test_clone_generate_and_queue_wiring_unchanged(self):
         klon = self._fns(app._clone_generate)

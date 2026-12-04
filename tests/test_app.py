@@ -243,6 +243,8 @@ class AppTests(unittest.TestCase):
         readme = (Path(app.__file__).parent / "README.md").read_text(encoding="utf-8")
         self.assertIn("HamaratLabs tarafından geliştirilmiştir.", readme.splitlines()[:4])
         for source in (app._brand(), app._splash(), app._footer(), readme):
+            # Alan adı (https://hamaratlabs.com, 1.4.4 marka bağlantısı) küçük harflidir; yazım denetimi dışında.
+            source = source.replace("hamaratlabs.com", "")
             for match in re.findall(r"hamarat\s*-?\s*labs", source, flags=re.IGNORECASE):
                 self.assertEqual(match, "HamaratLabs")
 

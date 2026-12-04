@@ -9,12 +9,14 @@ import functools
 import json
 import logging
 import random
+import re
 from html import escape
 from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, Thread
 from time import perf_counter
 from types import SimpleNamespace
+from urllib.parse import quote
 from uuid import uuid4
 
 import gradio as gr
@@ -542,8 +544,10 @@ def _mode_info(voice_id, emotion_label, text=""):
     if not voice:
         return t("Seçili ses bulunamadı; kütüphaneden yeniden seçin.")
     if instruction:
+        # 1.4.4: benzerlik uyarısı parlak kırmızı (.sv-danger); okunurluk için koyu kırmızı tonu (bkz. _CSS).
+        note = f'<span class="sv-danger">{escape(t(SIMILARITY_NOTE))}</span>'
         return t("**{ad}** · Kontrollü Klon kipi (`{instruction}`). ⚠️ {note} En sadık sonuç için “Nötr” kalsın.",
-                 ad=escape(_voice_name(voice)), instruction=instruction, note=t(SIMILARITY_NOTE))
+                 ad=escape(_voice_name(voice)), instruction=instruction, note=note)
     return t("**{ad}** · Devam kipi: kayıtlı sesin kendi kaydı ve metniyle sürdürülür; "
              "tarif ya da duygu eklenmez (en yüksek benzerlik).", ad=escape(_voice_name(voice)))
 
@@ -578,52 +582,81 @@ def _voice_error(exc):
     return gr.Error(tr_message(str(exc)) or t("İşlem yapılamadı."))
 
 
-def copy_voice_ui(voice_id):
-    try:
-        voice = vlib.copy_voice(voice_id)
-    except (vlib.VoiceError, PermissionError) as exc:
-        raise _voice_error(exc)
-    return _voice_list(), voice["id"], t("Kopyalandı: **{ad}** artık Seslerim'de.", ad=escape(voice["ad"]))
+def _bildir(msg, sure=5):
+    """Anlık sonuç iletisi (1.4.4): birkaç saniye görünen bildirim balonu, kalıcı durum yazısı değil.
+
+    "Kuyruğa eklendi", "Ses silindi.", "Kaydedildi" gibi iletiler eskiden Sonuç kartında ya da kartların
+    altında süresiz kalıyor, sonradan üretilen sesle ilgili sanılıyordu. Markdown kalını HTML'e çevrilir
+    (bildirim HTML gösterir); başlık boş (Gradio'nun İngilizce "Success" başlığı çıkmasın)."""
+    gr.Success(re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", msg or ""), duration=sure, title="")
+
+
+def _bildirerek(fn, lang):
+    """İleti döndüren olay işleyicisini sayfa dilinde çalıştırır, iletiyi bildirim balonuyla gösterir."""
+    @functools.wraps(fn)
+    def inner(*args, **kwargs):
+        with i18n.use(lang):
+            _bildir(fn(*args, **kwargs))
+    return inner
+
+
+def _iletiyi_bildir(fn, lang, sira):
+    """fn'in döndürdüğü demetin `sira`. öğesi (ileti) bildirim balonuna gider, kalanı çıktılara.
+    İşlevin kendisi (ve testleri) değişmez; ``__wrapped__`` ile ulaşılır."""
+    @functools.wraps(fn)
+    def inner(*args, **kwargs):
+        with i18n.use(lang):
+            out = list(fn(*args, **kwargs))
+            _bildir(out.pop(sira))
+            return tuple(out)
+    return inner
 
 
 def delete_voice_ui(voice_id, selected):
+    """Onay penceresinde "Evet, sil": ses silinir, onay penceresi kapanır, "Ses silindi." anlık bildirimdir."""
     try:
         vlib.delete_voice(voice_id)
     except vlib.VoiceError as exc:
         raise _voice_error(exc)
     new_selected = RANDOM_VOICE if selected == voice_id else selected
-    return _voice_list(), new_selected, t("Ses silindi."), None, gr.update(visible=False)
+    _bildir(t("Ses silindi."))
+    return _voice_list(), new_selected, None, gr.update(visible=False)
 
 
 # --- Efektler (üretim sonrası DSP) --------------------------------------------
 _FX_KEYS = list(fx.EFFECTS)
 
 
-def _fx_settings(*vals):
-    """[açık, yoğunluk] * 6 + oda ön ayarı → ses.json biçimindeki liste."""
-    room = vals[-1]
+def _fx_settings(levels=None, room="salon"):
+    """Efekt düğmeleri ({ad: 0-100}) + oda ön ayarı → ses.json biçimindeki liste.
+
+    1.4.4: aç/kapa kutucuğu yok; her efekt 0'dan başlar ve 0 = uygulanmaz. 0'dan büyük değerin ses
+    işleme davranışı eskisiyle aynıdır (aynı effects.py zinciri, aynı yoğunluk)."""
+    levels = levels if isinstance(levels, dict) else {}
     out = []
-    for i, key in enumerate(_FX_KEYS):
-        if vals[2 * i]:
-            entry = {"ad": key, "yogunluk": int(vals[2 * i + 1])}
+    for key in _FX_KEYS:
+        try:
+            level = int(round(float(levels.get(key) or 0)))
+        except (TypeError, ValueError):
+            level = 0
+        if level > 0:
+            entry = {"ad": key, "yogunluk": min(level, 100)}
             if key == "oda":
-                entry["on_ayar"] = room
+                entry["on_ayar"] = room if room in fx.ROOM_PRESETS else "salon"
             out.append(entry)
     return fx.clean_settings(out)
 
 
 def _fx_values(efektler):
+    """ses.json ön ayarı → [düğme değerleri {ad: 0-100}, oda ön ayarı] (select_voice_ui çıktısı)."""
     by_name = {e["ad"]: e for e in fx.clean_settings(efektler)}
-    values = []
-    for key in _FX_KEYS:
-        values += [key in by_name, by_name.get(key, {}).get("yogunluk", 50)]
-    values.append(by_name.get("oda", {}).get("on_ayar", "salon"))
-    return values
+    levels = {key: int(by_name[key]["yogunluk"]) if key in by_name else 0 for key in _FX_KEYS}
+    return [levels, by_name.get("oda", {}).get("on_ayar", "salon")]
 
 
-def apply_effects_ui(raw_path, *vals):
+def apply_effects_ui(raw_path, levels=None, room="salon"):
     """Ham sesin kopyasına efekt zinciri; model yeniden çalışmaz."""
-    settings = _fx_settings(*vals)
+    settings = _fx_settings(levels, room)
     if not raw_path:
         return None, None, t("Önce bir ses üretin; efektler üretilen sese uygulanır.")
     if not settings:
@@ -643,18 +676,22 @@ def apply_effects_ui(raw_path, *vals):
     )
 
 
-def save_fx_preset_ui(voice_id, *vals):
+def save_fx_preset_ui(voice_id, levels=None, room="salon"):
+    """Efekt ön ayarını seçili sese kaydeder (hazır seslerde de; kopyalamak gerekmez, bkz.
+    voice_library.update_effects). Sonuç anlık bildirimdir."""
     if not voice_id or voice_id == RANDOM_VOICE:
         raise gr.Error(t("Ön ayar yalnız kayıtlı bir sese kaydedilebilir."))
     try:
-        voice = vlib.update_effects(voice_id, _fx_settings(*vals))
+        voice = vlib.update_effects(voice_id, _fx_settings(levels, room))
     except vlib.VoiceError as exc:
         raise _voice_error(exc)
-    return t("Efekt ön ayarı **{ad}** sesine kaydedildi.", ad=escape(voice["ad"]))
+    msg = t("Efekt ön ayarı **{ad}** sesine kaydedildi.", ad=escape(_voice_name(voice)))
+    _bildir(msg)
+    return msg
 
 
 def select_voice_ui(voice_id, emotion_label, text):
-    """Kart seçimi: kip açıklaması ve sesin efekt ön ayarı yüklenir."""
+    """Kart seçimi: kip açıklaması ve sesin efekt ön ayarı (düğme değerleri + oda) yüklenir."""
     voice = vlib.get_voice(voice_id) if voice_id != RANDOM_VOICE else None
     values = _fx_values(voice["varsayilan_efektler"] if voice else [])
     return [voice_id, _mode_info(voice_id, emotion_label, text)] + values
@@ -1226,12 +1263,18 @@ BRAND_SIGNATURE_HTML = (
     f'by <b class="sv-sig-mark">{BRAND_NAME}</b></span>'
 )
 BRAND_FOOTER_TEXT = f"{BRAND_NAME} tarafından geliştirildi"  # Türkçe hâli; çevirisi _footer() içinde
+# 1.4.4: sol üstteki marka bu SABİT adrese gider. Bağlantı sıradan bir <a target="_blank">: tarayıcıda yeni
+# sekme; SesVer penceresinde pywebview bunu kullanıcının varsayılan tarayıcısında açar (desktop.py,
+# OPEN_EXTERNAL_LINKS_IN_BROWSER). Sayfaya URL açtıran bir köprü (js_api) eklenmedi.
+BRAND_URL = "https://hamaratlabs.com"
 
 
 def _brand():
-    """Kalıcı marka: sol üstte küçük logo + SesVer + "by HamaratLabs" (dil çubuğunun solunda)."""
-    return (f'<nav class="sv-nav"><div class="sv-brand"><span class="sv-logo">{_svg(_IC_WAVE)}</span>'
-            f'<span class="sv-brand-text"><span>SesVer</span>{BRAND_SIGNATURE_HTML}</span></div></nav>')
+    """Kalıcı marka: sol üstte küçük logo + SesVer + "by HamaratLabs" (dil çubuğunun solunda).
+    Tıklanınca hamaratlabs.com açılır (BRAND_URL)."""
+    return (f'<nav class="sv-nav"><a class="sv-brand sv-brand-link" href="{BRAND_URL}" target="_blank" '
+            f'rel="noopener noreferrer" title="hamaratlabs.com"><span class="sv-logo">{_svg(_IC_WAVE)}</span>'
+            f'<span class="sv-brand-text"><span>SesVer</span>{BRAND_SIGNATURE_HTML}</span></a></nav>')
 
 
 # --- Açılış ekranı ---------------------------------------------------------
@@ -1362,11 +1405,15 @@ def _result_note():
                                       "sayfa donmuş gibi görünse de çalışıyordur.") + "</p>")
 
 
-# "Efekt ekle": efekt kartını görünür alana kaydırır (akordeonu sunucu tarafı açar).
+# "Efekt ekle": efekt kartını görünür alana kaydırır ve ilk efekt düğmesine odaklanır (1.4.4: akordeon yok).
 _FX_JUMP_JS = """() => {
   const el = document.querySelector('.sv-fx');
   const still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (el) setTimeout(() => el.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: 'start' }), 80);
+  if (el) setTimeout(() => {
+    el.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: 'start' });
+    const d = el.querySelector('.sv-knob-dial');
+    if (d) d.focus({ preventScroll: true });
+  }, 80);
   return [];
 }"""
 
@@ -1546,7 +1593,9 @@ html, body, gradio-app { background: var(--sv-cream) !important; }
 #sv-tabs [role="tab"]:nth-child(2) { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3.5 13.8 9 19.5 10.8 13.8 12.6 12 18.5 10.2 12.6 4.5 10.8 10.2 9z'/></svg>"); }
 #sv-tabs [role="tab"]:nth-child(3) { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'><rect x='9' y='3' width='6' height='11' rx='3'/><path d='M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21'/></svg>"); }
 #sv-tabs [role="tab"]:nth-child(4) { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M13 2.5 5 13.5h6l-1 8 8-11h-6z'/></svg>"); }
-#sv-tabs [role="tab"]:nth-child(5) { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1'/></svg>"); }
+#sv-tabs [role="tab"]:nth-child(5) { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M4 6.5h11M4 12h11M4 17.5h6'/><path d='m15.5 14.5 5 3-5 3z'/></svg>"); }
+/* Ayarlar: herkesin tanıdığı dişli çark (1.4.4; eski simge güneşe benziyordu). Sağ üstteki giriş de aynı. */
+#sv-tabs [role="tab"]:nth-child(6), .sv-top-ayarlar { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z'/><circle cx='12' cy='12' r='3'/></svg>"); }
 /* İç sekmeler (Ses Oluştur): ikonsuz, sola dayalı, daha küçük hap. */
 #sv-subtabs > .tab-wrapper { justify-content: flex-start; margin: 0 0 18px; }
 #sv-subtabs [role="tab"]::before { display: none !important; }
@@ -1815,18 +1864,44 @@ body.sv-rtl textarea, body.sv-rtl input[type="text"] { unicode-bidi: plaintext; 
   letter-spacing: 0; color: var(--sv-ink-2); }
 .sv-empty { margin: 0; padding: 14px 16px; border-radius: 16px; border: 1px dashed var(--sv-line-2);
   font-size: .85rem; line-height: 1.5; color: var(--sv-muted); background: var(--sv-soft); }
-.sv-vgrid { flex-wrap: wrap !important; gap: 10px !important; }
-.sv-panel .sv-vcard, .sv-vcard { flex: 1 1 200px !important; min-width: 180px !important; gap: 10px !important;
-  padding: 14px !important; border-radius: 18px !important; background: var(--sv-soft) !important;
-  border: 1px solid var(--sv-line) !important; transition: background .2s, border-color .2s, box-shadow .2s, transform .2s var(--sv-ease); }
-.sv-vcard:hover { background: #fff !important; transform: translateY(-1px); box-shadow: var(--sv-shadow-sm); }
-.sv-vcard.is-selected { background: #fff !important; border-color: var(--sv-ink) !important;
-  box-shadow: 0 0 0 1px var(--sv-ink), 0 14px 30px -20px rgba(23,19,15,.6) !important; }
-.sv-vmeta h4 { margin: 6px 0 2px; font-size: .98rem; font-weight: 650; letter-spacing: -0.01em; color: var(--sv-ink); }
-.sv-vmeta p { margin: 0; font-size: .8rem; line-height: 1.45; color: var(--sv-muted); }
+/* Ses kartları (1.4.4): kartın tamamı seçim düğmesi (.sv-vpick), sağ üstte oynat (+ kendi seslerinde sil). */
+.sv-cards-in { display: flex; flex-direction: column; gap: 12px; }
+.sv-vgrid { display: flex; flex-wrap: wrap; gap: 10px; }
+.sv-vcard { position: relative; flex: 1 1 200px; min-width: 180px; border-radius: 18px; background: var(--sv-soft);
+  border: 1px solid var(--sv-line); transition: background .2s, border-color .2s, box-shadow .2s, transform .2s var(--sv-ease); }
+.sv-vcard:hover { background: #fff; transform: translateY(-1px); box-shadow: var(--sv-shadow-sm); }
+.sv-vcard.is-selected { background: #fff; border-color: var(--sv-ink);
+  box-shadow: 0 0 0 1px var(--sv-ink), 0 14px 30px -20px rgba(23,19,15,.6); }
+/* Seçili kartın sol alt köşesinde koyu onay rozeti (görünüşten belli olsun; yazı yok). */
+.sv-vcard.is-selected::after { content: ""; position: absolute; inset-inline-end: 12px; bottom: 12px; width: 22px; height: 22px;
+  border-radius: 50%; pointer-events: none; background: var(--sv-ink) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'><path d='m6 12.5 4 4L18 8.5'/></svg>") center / 13px no-repeat; }
+.sv-vpick { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; height: 100%;
+  margin: 0; padding: 14px 58px 16px 14px; border: 0; border-radius: inherit; background: transparent; color: inherit;
+  font: inherit; text-align: start; cursor: pointer; }
+.sv-vcard:has(.sv-vdel) .sv-vpick { padding-inline-end: 92px; }
+.sv-vpick:focus-visible { outline: 2px solid var(--sv-coral); outline-offset: 2px; }
+.sv-vcard.is-selected .sv-vpick { padding-bottom: 40px; }
+.sv-vname { margin: 6px 0 2px; font-size: .98rem; font-weight: 650; letter-spacing: -0.01em; color: var(--sv-ink); }
+.sv-vdesc { font-size: .8rem; line-height: 1.45; color: var(--sv-muted); }
+.sv-vtools { position: absolute; top: 10px; inset-inline-end: 10px; display: flex; gap: 6px; }
+.sv-vbtn { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; cursor: pointer;
+  color: var(--sv-ink); background: #fff; border: 1px solid var(--sv-line-2); box-shadow: var(--sv-shadow-sm);
+  transition: background .15s, color .15s, border-color .15s, transform .15s var(--sv-ease); }
+.sv-vbtn .sv-ic { width: 16px; height: 16px; }
+.sv-vbtn:hover { transform: translateY(-1px); border-color: var(--sv-ink); }
+.sv-vbtn:focus-visible { outline: 2px solid var(--sv-coral); outline-offset: 2px; }
+.sv-vplay { color: #fff; background: var(--sv-ink); border-color: var(--sv-ink); }
+.sv-vplay:hover { background: #000; }
+.sv-vplay .sv-ic-play { margin-inline-start: 2px; }
+.sv-vplay .sv-ic-stop, .sv-vplay.is-playing .sv-ic-play { display: none; }
+.sv-vplay.is-playing .sv-ic-stop { display: block; }
+.sv-vplay.is-playing { background: var(--sv-coral); border-color: var(--sv-coral); box-shadow: 0 0 0 4px rgba(242,92,59,.18); }
+.sv-vdel { color: var(--sv-muted); }
+.sv-vdel:hover { color: #C23A20; border-color: #D8452A; }
+body.sv-rtl .sv-vpick { direction: rtl; }
 .sv-cat { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: .75rem; font-weight: 650;
   letter-spacing: .02em; color: #B4432A; background: #FFF3EE; border: 1px solid rgba(242,92,59,.25); }
-.sv-vcard-actions, .sv-cand-actions, .sv-templates, .sv-confirm { flex-wrap: wrap !important; gap: 6px !important;
+.sv-cand-actions, .sv-templates { flex-wrap: wrap !important; gap: 6px !important;
   align-items: center !important; }
 .sv-btn.sv-mini { min-height: 34px; min-width: 0 !important; width: auto !important; flex: 0 0 auto !important;
   padding: 0 13px !important; font-size: .82rem !important; color: var(--sv-ink) !important; background: #fff !important;
@@ -1835,8 +1910,6 @@ body.sv-rtl textarea, body.sv-rtl input[type="text"] { unicode-bidi: plaintext; 
 .sv-btn.sv-mini:hover { border-color: var(--sv-ink) !important; transform: translateY(-1px); }
 .sv-btn.sv-mini-dark { background: var(--sv-ink) !important; color: #fff !important; border-color: var(--sv-ink) !important; }
 .sv-btn.sv-mini-danger:hover { border-color: #D8452A !important; color: #C23A20 !important; }
-.sv-confirm { padding: 10px 12px; border-radius: 14px; background: #FFF3EE; border: 1px solid rgba(242,92,59,.3); }
-.sv-confirm p { margin: 0 !important; font-size: .88rem !important; }
 .sv-fine-md p { margin: 0 !important; font-size: .82rem !important; line-height: 1.5 !important; color: var(--sv-muted) !important; }
 .sv-fine-md strong { color: var(--sv-ink-2); }
 .sv-card .block.sv-sample, .sv-panel .block.sv-sample { min-height: 0; }
@@ -2018,7 +2091,7 @@ body.sv-rtl .sv-mic-head, body.sv-rtl .sv-mic-msg, body.sv-rtl .sv-mic-meter { d
 .sv-topnav > .sv-topbtn { flex: 0 0 auto !important; width: auto !important; }
 .sv-btn.sv-topbtn:hover { color: var(--sv-ink) !important; border-color: var(--sv-line-2) !important; transform: translateY(-1px); }
 .sv-top-kuyruk { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M4 6.5h11M4 12h11M4 17.5h6'/><path d='m15.5 14.5 5 3-5 3z'/></svg>"); }
-.sv-top-ayarlar { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1'/></svg>"); }
+/* .sv-top-ayarlar simgesi: dişli çark, Ayarlar sekmesi kuralıyla birlikte (yukarıda). */
 .sv-top-kuyruk:not(.is-empty)::after { content: ""; width: 7px; height: 7px; border-radius: 50%; flex: none;
   background: #B9B0A8; }
 .sv-top-kuyruk.is-running { color: var(--sv-ink) !important; border-color: rgba(242,92,59,.45) !important; }
@@ -2151,6 +2224,144 @@ body.sv-rtl .sv-itable { direction: rtl; text-align: right; }
   .sv-btn.sv-topbtn { padding: 0 11px !important; font-size: .8rem !important; }
   .sv-btn.sv-topbtn::before { display: none; }
 }
+
+/* ==== 1.4.4 tur 2 ======================================================================== */
+/* Sekme geçişi: koyu seçim kutusu (.sv-tab-ink, _SEKME_JS) yeni sekmeye kayar; sekme yazısı üstte kalır. */
+#sv-tabs > .tab-wrapper .tab-container[role="tablist"] { position: relative; }
+#sv-tabs .sv-tab-ink { position: absolute; left: 0; top: 0; z-index: 0; border-radius: 999px; pointer-events: none;
+  background: var(--sv-ink); box-shadow: 0 6px 16px -8px rgba(23,19,15,.7);
+  transition: transform .36s var(--sv-ease), width .36s var(--sv-ease), height .36s var(--sv-ease), opacity .2s; }
+#sv-tabs [role="tablist"].sv-has-ink [role="tab"] { position: relative; z-index: 1; }
+#sv-tabs [role="tablist"].sv-has-ink [role="tab"].selected { background: transparent !important; box-shadow: none; }
+#sv-tabs [role="tablist"].sv-has-ink [role="tab"]:not(.selected):hover { background: rgba(23,19,15,.04) !important; }
+@media (prefers-reduced-motion: reduce) { #sv-tabs .sv-tab-ink { transition: none !important; } }
+
+/* Marka bağlantısı (hamaratlabs.com) */
+a.sv-brand-link { text-decoration: none; color: var(--sv-ink); border-radius: 12px; }
+a.sv-brand-link:hover .sv-sig-mark { color: var(--sv-coral); }
+a.sv-brand-link:hover .sv-logo { border-color: var(--sv-line-2); }
+a.sv-brand-link:focus-visible { outline: 2px solid var(--sv-coral); outline-offset: 4px; }
+
+/* Ses Kütüphanesi başlığı: okuma dili seçici (çip görünümünde açılır liste). */
+.row.sv-frame-bar-row { flex-wrap: wrap !important; align-items: center !important; gap: 6px !important;
+  background: transparent !important; border: 0 !important; }
+.sv-frame-bar-row > * { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; }
+.sv-frame-bar-row > .sv-frame-chips { flex: 0 1 auto !important; }
+.sv-frame-bar-row > .sv-frame-lock { margin-inline-start: auto; }
+.sv-read-tag { padding-inline-end: 9px; margin-inline-end: -4px; }
+.sv-read-tag .sv-ic { color: var(--sv-coral); }
+.block.sv-read-lang { width: auto !important; background: transparent !important; border: 0 !important;
+  box-shadow: none !important; padding: 0 !important; }
+.sv-read-lang .wrap { min-height: 0 !important; height: 32px; border-radius: 999px !important; padding: 0 4px 0 12px !important;
+  background: rgba(255,255,255,.95) !important; border: 1.5px solid var(--sv-ink) !important;
+  box-shadow: 0 1px 2px rgba(80,20,10,.10) !important; cursor: pointer; }
+.sv-read-lang .wrap-inner { padding: 0 !important; min-height: 0 !important; height: 100%; }
+.sv-read-lang .secondary-wrap { height: 100%; align-items: center; }
+.sv-read-lang .wrap:hover { background: #fff !important; }
+.sv-read-lang .wrap:focus-within { box-shadow: 0 0 0 3px rgba(242,92,59,.35) !important; }
+.sv-read-lang input { width: 12ch !important; min-width: 0 !important; height: 28px !important; padding: 0 !important;
+  font-size: .82rem !important; font-weight: 650 !important; color: var(--sv-ink) !important; cursor: pointer; }
+.sv-read-lang .icon-wrap { color: var(--sv-ink) !important; width: 18px; }
+.sv-read-note p { color: #8A2E17 !important; }
+
+/* Benzerlik uyarısı: parlak kırmızı (#DC0000: kâğıt #FFF üstünde 5,2:1, krem #F4F1EC üstünde 4,6:1; WCAG AA). */
+.sv-danger, #preview-box .sv-danger { color: #DC0000 !important; font-weight: 650; font-family: inherit; }
+.sv-fine.sv-danger-note { color: #DC0000; font-weight: 550; }
+.sv-fine.sv-danger-note b { color: #DC0000; }
+
+/* Efekt düğmeleri (fiziksel ses düğmesi; ~%85 yay) */
+.sv-knob-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 14px 8px; }
+.sv-knob { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; }
+.sv-knob-dial { position: relative; width: 76px; height: 76px; border-radius: 50%; cursor: grab; touch-action: none;
+  -webkit-user-select: none; user-select: none; outline: none; }
+.sv-knob.is-drag .sv-knob-dial { cursor: grabbing; }
+.sv-knob-dial svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.sv-knob-track, .sv-knob-fill { fill: none; stroke-width: 8; stroke-linecap: round; }
+.sv-knob-track { stroke: #ECE6DF; }
+.sv-knob-fill { stroke: var(--sv-coral); }
+.sv-knob-cap { position: absolute; inset: 17px; border-radius: 50%; background: linear-gradient(180deg, #fff, #F3EFEA);
+  border: 1px solid var(--sv-line-2); box-shadow: 0 4px 10px -4px rgba(23,19,15,.35), inset 0 1px 0 #fff;
+  transform: rotate(calc((var(--v, 0) * 3.06 - 153) * 1deg)); transition: transform .08s linear; }
+.sv-knob-cap i { position: absolute; left: 50%; top: 4px; width: 3px; height: 9px; margin-left: -1.5px; border-radius: 2px;
+  background: var(--sv-ink-2); }
+.sv-knob.is-on .sv-knob-cap i { background: var(--sv-coral); }
+.sv-knob-val { position: absolute; left: 0; right: 0; bottom: -3px; text-align: center; font-size: .72rem; font-weight: 700;
+  font-variant-numeric: tabular-nums; color: var(--sv-muted); pointer-events: none; }
+.sv-knob.is-on .sv-knob-val { color: var(--sv-ink); }
+.sv-knob-label { max-width: 100%; text-align: center; font-size: .78rem; font-weight: 600; line-height: 1.25;
+  color: var(--sv-ink-2); overflow-wrap: anywhere; }
+.sv-knob-dial:focus-visible { box-shadow: 0 0 0 3px rgba(242,92,59,.45); }
+.sv-knob-dial:hover .sv-knob-track { stroke: #E2DAD1; }
+@media (prefers-reduced-motion: reduce) { .sv-knob-cap { transition: none; } }
+
+/* Onay pencereleri (.sv-modal: ekranı örten katman; .sv-modal-box: ortadaki kutu) */
+.sv-modal { position: fixed !important; inset: 0 !important; z-index: 900 !important; display: flex !important;
+  align-items: center !important; justify-content: center !important; padding: 20px !important; margin: 0 !important;
+  width: auto !important; max-width: none !important; background: rgba(23,19,15,.48) !important; border: 0 !important;
+  border-radius: 0 !important; box-shadow: none !important; overflow: auto; animation: sv-modal-in .18s ease-out; }
+.sv-modal.hide, .sv-modal[hidden] { display: none !important; }
+.sv-modal > .sv-modal-box, .sv-modal-box { position: relative; flex: 0 1 auto !important; width: min(440px, 100%) !important;
+  max-height: calc(100vh - 40px); overflow: auto; gap: 18px !important; padding: 24px !important; border-radius: 22px !important;
+  background: var(--sv-paper) !important; border: 1px solid var(--sv-line) !important;
+  box-shadow: 0 30px 80px -20px rgba(23,19,15,.55) !important; animation: sv-modal-box .2s var(--sv-ease); }
+.sv-modal-box.sv-modal-wide { width: min(980px, 100%) !important; }
+.sv-modal-box.sv-report { width: min(640px, 100%) !important; }
+.sv-modal-text p { margin: 0 !important; font-size: 1rem !important; line-height: 1.55 !important; color: var(--sv-ink) !important; }
+.sv-modal-text p + p { margin-top: 8px !important; }
+.row.sv-modal-actions { justify-content: flex-end !important; gap: 10px !important; flex-wrap: wrap !important; }
+.sv-btn.sv-modal-cancel, .sv-btn.sv-modal-danger { min-height: 44px; padding: 0 20px !important; font-size: .92rem !important;
+  flex: 0 0 auto !important; width: auto !important; }
+.sv-btn.sv-modal-cancel::before, .sv-btn.sv-modal-danger::before { display: none; }
+.sv-btn.sv-modal-cancel { color: var(--sv-ink) !important; background: #fff !important; border: 1px solid var(--sv-line-2) !important;
+  box-shadow: none !important; }
+.sv-btn.sv-modal-cancel:hover { border-color: var(--sv-ink) !important; }
+.sv-btn.sv-modal-danger { color: #fff !important; background: #C4201B !important; border: 0 !important;
+  box-shadow: 0 10px 22px -12px rgba(196,32,27,.9) !important; }
+.sv-btn.sv-modal-danger:hover { background: #A51814 !important; }
+.sv-btn.sv-modal-cancel:focus-visible, .sv-btn.sv-modal-danger:focus-visible { outline: 2px solid var(--sv-coral) !important;
+  outline-offset: 3px; }
+html.sv-modal-open, html.sv-modal-open body { overflow: hidden !important; }
+@keyframes sv-modal-in { from { opacity: 0; } }
+@keyframes sv-modal-box { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+@media (prefers-reduced-motion: reduce) { .sv-modal, .sv-modal-box { animation: none !important; } }
+body.sv-rtl .sv-modal-text { direction: rtl; text-align: right; }
+
+/* Dosya indirme alanı (gr.File, ör. Hızlı Mod altyazısı): okunur dosya adı + açıkça "İndir" düğmesi.
+   Düğme yazısı sayfa dilinde --sv-indir değişkeninden gelir (_build_page). */
+.block.sv-dlfile { padding: 12px 14px !important; border-radius: 16px !important; background: var(--sv-soft) !important;
+  border: 1px solid var(--sv-line) !important; box-shadow: none !important; }
+.sv-dlfile label[data-testid="block-label"] { position: static !important; display: inline-flex !important; margin: 0 0 8px !important;
+  padding: 0 !important; background: transparent !important; border: 0 !important; box-shadow: none !important;
+  font-size: .8rem !important; font-weight: 650 !important; color: var(--sv-ink-2) !important; }
+.sv-dlfile .file-preview-holder, .sv-dlfile table, .sv-dlfile tbody { display: block !important; width: 100% !important;
+  max-height: none !important; overflow: visible !important; }
+.sv-dlfile tr.file { display: flex !important; align-items: center; gap: 12px; padding: 0 !important; background: transparent !important;
+  border: 0 !important; }
+.sv-dlfile td { padding: 0 !important; border: 0 !important; }
+.sv-dlfile td.filename { flex: 1 1 auto; min-width: 0; font-size: .88rem !important; font-weight: 600; color: var(--sv-ink) !important;
+  white-space: normal !important; overflow-wrap: anywhere; }
+.sv-dlfile td.filename * { white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+  max-width: none !important; }
+.sv-dlfile td.download { flex: 0 0 auto; }
+.sv-dlfile td.download a { display: inline-flex !important; align-items: center; gap: 8px; min-height: 40px; padding: 0 16px;
+  border-radius: 999px; font-size: 0 !important; color: #fff !important; background: var(--sv-ink); text-decoration: none !important;
+  white-space: nowrap; }
+.sv-dlfile td.download a:hover { background: #000; }
+.sv-dlfile td.download a > * { display: none !important; }
+.sv-dlfile td.download a::before { content: ""; width: 16px; height: 16px; background: currentColor;
+  -webkit-mask: var(--sv-ic-dl) center / contain no-repeat; mask: var(--sv-ic-dl) center / contain no-repeat; }
+.sv-dlfile td.download a::after { content: var(--sv-indir, "⬇"); font-size: .86rem; font-weight: 650; }
+.sv-dlfile { --sv-ic-dl: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 4v11m-5-5 5 5 5-5M5 20h14'/></svg>"); }
+
+/* Anlık sonuç bildirimi (_bildir): Gradio'nun İngilizce "Success" başlığı gizlenir, yalnız ileti kalır. */
+.toast-body.success .toast-title { display: none !important; }
+.toast-body.success .toast-text { color: var(--sv-ink) !important; font-size: .9rem !important; }
+
+/* Kaydet düğmeleri: kaydetme simgesi (oynat değil). */
+.sv-btn.sv-ic-save { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z'/><path d='M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7'/><path d='M7 3v4a1 1 0 0 0 1 1h7'/></svg>"); }
+
+/* Ses Klonlama: "Bu referansı Ses Kütüphanesi'ne kaydet" hep açık bölüm (akordeon değil). */
+.sv-clone-lib { gap: 16px !important; background: transparent !important; border: 0 !important; padding: 0 !important; }
 """
 
 _THEME = gr.themes.Base(
@@ -2326,6 +2537,147 @@ _TEK_OYNATICI_JS = """
         }, true);
     })();
 """
+# Sekme geçişi (1.4.4): üst sekmelerdeki koyu seçim kutusu yeni sekmeye kayarak geçer. Kutu sekme
+# listesinin içinde tek bir öğedir (.sv-tab-ink), seçili sekmenin konumuna/boyutuna taşınır (fiziksel
+# offsetLeft: sağdan sola sayfada da doğru yöne). Hareket azaltma açıkken anında. Kutu yoksa (betik
+# çalışmadıysa) eski görünüm (.selected arka planı) kalır. Gizli sekmeler (Kuyruk/Ayarlar) seçilince
+# kutu söner; sağ üstteki giriş koyu görünür.
+_SEKME_JS = """
+    (() => {
+        if (window.__svSekme) return;
+        window.__svSekme = true;
+        const still = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+        let list = null, ink = null, gozcu = null, boy = null;
+        function yerlestir(anim) {
+            if (!list || !list.isConnected) return;
+            if (!ink || ink.parentNode !== list) {
+                ink = document.createElement('span');
+                ink.className = 'sv-tab-ink';
+                ink.setAttribute('aria-hidden', 'true');
+                list.append(ink);  // sonda: sekmelerin :nth-child simge kuralları kaymasın
+                list.classList.add('sv-has-ink');
+                anim = false;
+            }
+            const sel = list.querySelector('[role="tab"][aria-selected="true"], [role="tab"].selected');
+            if (!sel || !sel.getClientRects().length) { ink.style.opacity = '0'; return; }
+            const gecis = anim && !still() && ink.style.opacity !== '0';
+            ink.style.transition = gecis ? '' : 'none';
+            ink.style.opacity = '1';
+            ink.style.width = sel.offsetWidth + 'px';
+            ink.style.height = sel.offsetHeight + 'px';
+            ink.style.transform = 'translate(' + sel.offsetLeft + 'px, ' + sel.offsetTop + 'px)';
+            if (!gecis) { void ink.offsetWidth; ink.style.transition = ''; }
+        }
+        function bagla() {
+            const l = document.querySelector('#sv-tabs > .tab-wrapper [role="tablist"]');
+            if (!l || l === list) { if (list) yerlestir(false); return; }
+            list = l;
+            if (gozcu) gozcu.disconnect();
+            gozcu = new MutationObserver(() => yerlestir(true));
+            gozcu.observe(list, { subtree: true, attributes: true, attributeFilter: ['class', 'aria-selected'] });
+            if (window.ResizeObserver) {
+                if (boy) boy.disconnect();
+                boy = new ResizeObserver(() => yerlestir(false));
+                boy.observe(list);
+            }
+            yerlestir(false);
+        }
+        setInterval(bagla, 500);
+        bagla();
+    })();
+"""
+# Onay pencereleri (1.4.4; bkz. _onay_penceresi): görünür .sv-modal'a dialog rolü, ilk odak güvenli
+# düğmede (Vazgeç), Tab pencerede döner, Esc ve arka plana tıklama Vazgeç'e basar; kapanınca odak açan
+# öğeye (yoksa sayfaya) döner. Sayfa kaydırması pencere açıkken kilitli.
+_MODAL_JS = """
+    (() => {
+        if (window.__svModal) return;
+        window.__svModal = true;
+        let acik = null, onceki = null;
+        const odak = (m) => [...m.querySelectorAll('button, [href], input, textarea, select, [tabindex]')]
+            .filter((e) => !e.disabled && e.tabIndex >= 0 && e.getClientRects().length);
+        const vazgec = (m) => m.querySelector('.sv-modal-cancel button, button.sv-modal-cancel, .sv-modal-cancel');
+        function tara() {
+            const m = [...document.querySelectorAll('.sv-modal')].find((e) => e.getClientRects().length);
+            if (m && m !== acik) {
+                acik = m;
+                onceki = document.activeElement;
+                m.setAttribute('role', 'dialog');
+                m.setAttribute('aria-modal', 'true');
+                const metin = m.querySelector('.sv-modal-text, .sv-head h3');
+                if (metin) {
+                    metin.id = metin.id || 'sv-modal-' + Math.random().toString(36).slice(2, 9);
+                    m.setAttribute('aria-labelledby', metin.id);
+                }
+                document.documentElement.classList.add('sv-modal-open');
+                setTimeout(() => { const ilk = vazgec(m) || odak(m)[0]; if (ilk) ilk.focus(); }, 40);
+            } else if (!m && acik) {
+                acik = null;
+                document.documentElement.classList.remove('sv-modal-open');
+                if (onceki && onceki.isConnected && onceki.getClientRects().length) onceki.focus();
+                onceki = null;
+            }
+        }
+        setInterval(tara, 100);
+        document.addEventListener('keydown', (ev) => {
+            if (!acik) return;
+            if (ev.key === 'Escape') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const c = vazgec(acik);
+                if (c) c.click();
+                return;
+            }
+            if (ev.key !== 'Tab') return;
+            const f = odak(acik);
+            if (!f.length) return;
+            const i = f.indexOf(document.activeElement);
+            if (ev.shiftKey && i <= 0) { ev.preventDefault(); f[f.length - 1].focus(); }
+            else if (!ev.shiftKey && (i === -1 || i === f.length - 1)) { ev.preventDefault(); f[0].focus(); }
+        }, true);
+        document.addEventListener('focusin', (ev) => {
+            if (!acik || acik.contains(ev.target) || ev.target.closest('.toast-wrap, [data-testid="toast-body"]')) return;
+            const f = odak(acik);
+            if (f.length) f[0].focus();
+        }, true);
+        document.addEventListener('mousedown', (ev) => {
+            if (acik && ev.target === acik) { const c = vazgec(acik); if (c) c.click(); }
+        }, true);
+    })();
+"""
+# Seed alanları (1.4.4; Ses Oluştur adayları + Hızlı Mod): yalnız rakam yazılır (Arapça-Hint rakamları
+# Latin'e çevrilir), 0'ın altı yazılamaz (eksi işareti girmez), üst sınırı (SEED_EN_FAZLA) aşan tuş/yapıştırma
+# geri alınır. Boş bırakmak serbesttir (Hızlı Mod: rastgele). Sunucu yine denetler (seed_coz).
+_SEED_JS = """
+    (() => {
+        if (window.__svSeed) return;
+        window.__svSeed = true;
+        const EN = %d;
+        const alan = (e) => !!(e && e.matches && e.matches('.sv-seed-alan input, .sv-seed-alan textarea'));
+        const latin = (s) => s.replace(/[\\u0660-\\u0669]/g, (d) => String(d.charCodeAt(0) - 0x660))
+            .replace(/[\\u06F0-\\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x6F0));
+        document.addEventListener('focusin', (ev) => {
+            const e = ev.target;
+            if (!alan(e)) return;
+            e.setAttribute('inputmode', 'numeric');
+            e.setAttribute('autocomplete', 'off');
+            if (e.dataset.svSon === undefined) e.dataset.svSon = e.value;
+        }, true);
+        document.addEventListener('input', (ev) => {
+            const e = ev.target;
+            if (!alan(e)) return;
+            let v = latin(e.value).replace(/[^0-9]+/g, '');
+            if (v.length > 1) v = v.replace(/^0+(?=[0-9])/, '');
+            if (v !== '' && (v.length > String(EN).length || Number(v) > EN)) v = e.dataset.svSon || '';
+            if (v !== e.value) {
+                const p = Math.max(0, (e.selectionStart || 0) - (e.value.length - v.length));
+                e.value = v;
+                try { e.setSelectionRange(p, p); } catch (x) { /* yok */ }
+            }
+            e.dataset.svSon = v;
+        }, true);
+    })();
+""" % SEED_EN_FAZLA
 _JS = """() => {
     document.querySelectorAll('.dark').forEach((el) => el.classList.remove('dark'));
     const raw = new RegExp(%s);
@@ -2350,19 +2702,330 @@ def _frame_bar(chips):
                  f'<span class="sv-chip sv-chip-dark">{_svg(_IC_LOCK)}{t("Yerel")}</span></div>')
 
 
-def _card_html(voice):
+_IC_SPEAK = ('<path d="M4 9.5v5M8 7v10M12 4.5v15"/><path d="M16 8.5a5 5 0 0 1 0 7M18.6 6a8.5 8.5 0 0 1 0 12"/>')
+_IC_PLAY_FILL = '<path d="M8.5 5.8v12.4a.8.8 0 0 0 1.2.7l10-6.2a.8.8 0 0 0 0-1.4l-10-6.2a.8.8 0 0 0-1.2.7z" fill="currentColor" stroke="none"/>'
+_IC_STOP_FILL = '<rect x="6.5" y="6.5" width="11" height="11" rx="2.2" fill="currentColor" stroke="none"/>'
+_IC_TRASH = ('<path d="M4.5 7h15M10 11v6M14 11v6"/><path d="M6.5 7l.9 11.2A2 2 0 0 0 9.4 20h5.2a2 2 0 0 0 2-1.8L17.5 7"/>'
+             '<path d="M9.5 7V5a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v2"/>')
+
+# --- Okuma dili (1.4.4) -----------------------------------------------------------------------
+# VoxCPM2 30 dili metinden kendisi tanır, dil etiketi gerekmez (OpenBMB/VoxCPM README: "30-Language
+# Multilingual ... no language tag needed"; Türkçe dahil). Bu yüzden okuma dili modele GİTMEZ ve
+# üretimi değiştirmez; yazmaya yardım eder: çevirisi olan dillerde (arayüzün 11 dili) örnek metin ve
+# metin kutusu ipucu o dilde, sağdan sola yazılan dillerde (Arapça, İbranice) kutu sağdan başlar ve
+# Türkçe dışında yalnız Türkçe okuyan Hızlı Mod'un durumu söylenir. Arayüz dilinden (sağ üstteki
+# seçici) ayrıdır; varsayılanı sayfanın dilidir. Liste README'deki 30 dildir (adlar kendi dillerinde).
+OKUMA_DILLERI = {
+    "tr": "Türkçe", "ar": "العربية", "da": "Dansk", "de": "Deutsch", "el": "Ελληνικά", "en": "English",
+    "es": "Español", "fi": "Suomi", "fr": "Français", "he": "עברית", "hi": "हिन्दी", "id": "Bahasa Indonesia",
+    "it": "Italiano", "ja": "日本語", "km": "ខ្មែរ", "ko": "한국어", "lo": "ລາວ", "ms": "Bahasa Melayu",
+    "my": "မြန်မာ", "nl": "Nederlands", "no": "Norsk", "pl": "Polski", "pt": "Português", "ru": "Русский",
+    "sv": "Svenska", "sw": "Kiswahili", "th": "ไทย", "tl": "Tagalog", "vi": "Tiếng Việt", "zh": "中文",
+}
+OKUMA_SAGDAN_SOLA = ("ar", "he")
+
+
+def _metin_ipucu(dil):
+    """Metin kutusu ipucu, okuma dilinde (çevirisi olan dillerde)."""
+    return t("Seslendirilecek metni buraya yazın…", dil)
+
+
+def _okuma_secenekleri():
+    """Türkçe başta; sonra Latin alfabeli adlar, sonra diğer yazılar (kendi içinde alfabetik)."""
+    def anahtar(item):
+        ad = item[1]
+        return (ord(ad[0]) > 0x24F, vlib.fold(ad) if ord(ad[0]) <= 0x24F else ad)
+    rest = sorted(((k, v) for k, v in OKUMA_DILLERI.items() if k != "tr"), key=anahtar)
+    return [(OKUMA_DILLERI["tr"], "tr")] + [(v, k) for k, v in rest]
+
+
+def _okuma_varsayilan(lang):
+    return lang if lang in OKUMA_DILLERI else "tr"
+
+
+def okuma_dili_ui(kod, text, lang):
+    """Okuma dili değişti: (metin kutusu güncellemesi, not). Metin yalnız boşsa ya da bir dilin örnek
+    metniyse o dilin örneğiyle değişir; kullanıcının yazdığına dokunulmaz."""
+    kod = kod if kod in OKUMA_DILLERI else "tr"
+    ornekler = {t(_SAMPLE_TEXT, dil) for dil in i18n.LANGUAGES} | {""}
+    yeni = {"rtl": kod in OKUMA_SAGDAN_SOLA,
+            "placeholder": _metin_ipucu(kod if kod in i18n.LANGUAGES else lang)}
+    if kod in i18n.LANGUAGES and (text or "").strip() in ornekler:
+        yeni["value"] = t(_SAMPLE_TEXT, kod)
+    note = "" if kod == "tr" else t("Hızlı Mod yalnız Türkçe okur.", lang)
+    return gr.update(**yeni), note
+
+
+# --- Ses kartları (1.4.4) ----------------------------------------------------------------------
+# Kartın tamamı seçim düğmesidir (fare, dokunma, klavye: Tab + Enter/Boşluk); "Seç" ve "Kopyala" yok.
+# Sağ üstte yalnız oynat simgesi (çalarken durdur); örnek tarayıcıda çalar, sayfadaki tek oynatıcı
+# kuralına (_TEK_OYNATICI_JS) uyar. Kendi seslerinde çöp kutusu silme onay penceresini açar.
+def _dosya_adresi(path):
+    """Gradio'nun izinli dosya yolu (allowed_paths: voices/hazir, voices/seslerim); kök _KART_JS'te eklenir."""
+    return "/gradio_api/file=" + quote(str(path))
+
+
+def _card_html(voice, selected=False):
     # Hazır seslerin meta verisi Türkçe yazılmıştır; arayüz diline çevrilir (kendi sesleriniz olduğu gibi kalır).
     tr_ = t if voice.get("hazir") or voice.get("id") == RANDOM_VOICE else (lambda s: s)
-    return (f'<div class="sv-vmeta"><span class="sv-cat">{escape(tr_(voice["kategori"] or "Genel"))}</span>'
-            f'<h4>{escape(_voice_name(voice))}</h4><p>{escape(tr_(voice["aciklama"] or ""))}</p></div>')
+    ad = _voice_name(voice)
+    vid = escape(voice["id"])
+    pick = (f'<button type="button" class="sv-vpick" data-act="sec" data-id="{vid}" '
+            f'aria-pressed="{"true" if selected else "false"}">'
+            f'<span class="sv-cat">{escape(tr_(voice["kategori"] or "Genel"))}</span>'
+            f'<span class="sv-vname">{escape(ad)}</span>'
+            f'<span class="sv-vdesc">{escape(tr_(voice["aciklama"] or ""))}</span></button>')
+    tools = []
+    if voice.get("ornek"):
+        dinle, durdur = t("Örneği dinle: {ad}", ad=ad), t("Örneği durdur: {ad}", ad=ad)
+        tools.append(f'<button type="button" class="sv-vbtn sv-vplay" data-act="dinle" '
+                     f'data-src="{escape(_dosya_adresi(voice["ornek"]))}" aria-pressed="false" '
+                     f'aria-label="{escape(dinle)}" title="{escape(dinle)}" data-label-play="{escape(dinle)}" '
+                     f'data-label-stop="{escape(durdur)}">{_svg(_IC_PLAY_FILL, "sv-ic sv-ic-play")}'
+                     f'{_svg(_IC_STOP_FILL, "sv-ic sv-ic-stop")}</button>')
+    if not voice.get("hazir") and voice.get("id") != RANDOM_VOICE:
+        sil = t("Sil: {ad}", ad=ad)
+        tools.append(f'<button type="button" class="sv-vbtn sv-vdel" data-act="sil" data-id="{vid}" '
+                     f'aria-label="{escape(sil)}" title="{escape(sil)}">{_svg(_IC_TRASH)}</button>')
+    return (f'<div class="sv-vcard{" is-selected" if selected else ""}" data-id="{vid}">{pick}'
+            f'<div class="sv-vtools">{"".join(tools)}</div></div>')
+
+
+def _cards_html(items, current):
+    """Ses kartlarının tamamı (Hazır sesler | Seslerim). Seçim/silme tıklamaları _KART_JS → kart_komut_ui."""
+    hazir = [_RANDOM_CARD] + [v for v in items or [] if v["hazir"]]
+    mine = [v for v in items or [] if not v["hazir"]]
+    parts = []
+    for title, group in ((t("Hazır sesler"), hazir), (t("Seslerim"), mine)):
+        parts.append(f'<div class="sv-group-title">{title}<span>{len(group)}</span></div>')
+        if not group:
+            parts.append('<p class="sv-empty">' + t("Henüz kayıtlı sesiniz yok. “Ses Oluştur” sekmesinden "
+                                                    "seçimlerle tarif edin ya da kendi kaydınızı yükleyin.") + "</p>")
+            continue
+        parts.append('<div class="sv-vgrid">' + "".join(_card_html(v, v["id"] == current) for v in group) + "</div>")
+    return '<div class="sv-cards-in">' + "".join(parts) + "</div>"
+
+
+def kart_komut_ui(emotion, text, evt: gr.EventData):
+    """Kart tıklaması (_KART_JS olay verisi: act, id). Çıktılar: seçili ses, kip açıklaması, efekt
+    düğmeleri, oda, silinecek ses, silme onay penceresi, onay metni."""
+    data = getattr(evt, "_data", None) or {}
+    act, vid = str(data.get("act") or ""), str(data.get("id") or "")
+    keep = gr.update()
+    if act == "sec" and (vid == RANDOM_VOICE or vlib.get_voice(vid)):
+        return (*select_voice_ui(vid, emotion, text), keep, keep, keep)
+    if act == "sil":
+        voice = vlib.get_voice(vid)
+        if voice and not voice["hazir"]:
+            return (keep, keep, keep, keep, vid, gr.update(visible=True),
+                    t("**{ad}** silinsin mi? Bu işlem geri alınamaz.", ad=escape(voice["ad"])))
+    return (keep,) * 7
+
+
+# Kart ızgarası (gr.HTML js_on_load): olay yetkilendirme kökte; Gradio yeniden çizimi DOM'u yerinde
+# yamaladığı için (aynı düğümler) dinleyiciler kalır. Seçim anında görünür (sunucu cevabını beklemez).
+_KART_JS = """
+const kok = () => ((window.gradio_config && window.gradio_config.root) || location.origin).replace(/\\/$/, '');
+let au = null, calan = null;
+function durum() {
+  element.querySelectorAll('.sv-vplay').forEach((b) => {
+    const on = !!(au && !au.paused && calan === b.dataset.src);
+    b.classList.toggle('is-playing', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const ad = on ? b.dataset.labelStop : b.dataset.labelPlay;
+    b.setAttribute('aria-label', ad);
+    b.setAttribute('title', ad);
+  });
+}
+function dinle(b) {
+  if (!au) {
+    au = new Audio();
+    au.preload = 'none';
+    ['play', 'pause', 'ended', 'error'].forEach((e) => au.addEventListener(e, durum));
+  }
+  if (calan === b.dataset.src && !au.paused) {
+    au.pause();
+    au.currentTime = 0;
+    calan = null;
+    durum();
+    return;
+  }
+  calan = b.dataset.src;
+  au.src = kok() + b.dataset.src;
+  au.play().catch(() => { calan = null; durum(); });
+  durum();
+}
+element.addEventListener('click', (ev) => {
+  const b = ev.target.closest('[data-act]');
+  if (!b || !element.contains(b)) return;
+  ev.preventDefault();
+  const act = b.dataset.act;
+  if (act === 'dinle') { dinle(b); return; }
+  if (act === 'sec') {
+    if (b.getAttribute('aria-pressed') === 'true') return;
+    element.querySelectorAll('.sv-vcard').forEach((c) => c.classList.toggle('is-selected', c.dataset.id === b.dataset.id));
+    element.querySelectorAll('.sv-vpick').forEach((p) => p.setAttribute('aria-pressed', p.dataset.id === b.dataset.id ? 'true' : 'false'));
+  }
+  trigger('click', { act: act, id: b.dataset.id });
+});
+watch('value', durum);
+"""
+
+
+# --- Efekt düğmeleri (1.4.4) -------------------------------------------------------------------
+# Fiziksel cihazlardaki döner ses düğmesi: ~%85'lik yay (306°, boşluk altta). Değer 0-100, adım 5;
+# 0 = efekt uygulanmaz. Fare/dokunma: düğmeyi çevirir gibi sürükle (ya da yaya tıkla), tekerlek,
+# klavye (oklar, PageUp/PageDown, Home/End), çift tıklama 0'a döndürür. Ekran okuyucu: role="slider".
+# Şablon gr.HTML'in ${...} ifadeleriyle tarayıcıda değerden çizilir; JS sürüklerken DOM'u doğrudan
+# günceller, bırakınca props.value'yu yazar (Gradio "change" olayı → apply_effects_ui).
+FX_YAY = 306
+_FX_YOL = "M 31.84 85.64 A 40 40 0 1 1 68.16 85.64"  # merkez (50,50), r=40, -153°..+153° (üstten saat yönü)
+
+
+def _js_template_text(s):
+    """Çevrilmiş metni şablon içine güvenle koy (HTML kaçışı + JS şablon dizgisi karakterleri)."""
+    return escape(s).replace("\\", "&#92;").replace("`", "&#96;").replace("$", "&#36;")
+
+
+def _fx_knobs_template():
+    parts = []
+    for key, label in fx.EFFECTS.items():
+        ad = _js_template_text(t(label))
+        v = "(+((value || {})." + key + ") || 0)"
+        parts.append(
+            f'<div class="sv-knob${{{v} > 0 ? \' is-on\' : \'\'}}" data-key="{key}">'
+            f'<div class="sv-knob-dial" role="slider" tabindex="0" aria-label="{ad}" aria-valuemin="0" '
+            f'aria-valuemax="100" aria-valuenow="${{{v}}}" aria-valuetext="${{{v}}}" style="--v: ${{{v}}}">'
+            f'<svg viewBox="0 0 100 100" aria-hidden="true" focusable="false">'
+            f'<path class="sv-knob-track" d="{_FX_YOL}" pathLength="100"/>'
+            f'<path class="sv-knob-fill" d="{_FX_YOL}" pathLength="100" '
+            f'style="stroke-dasharray: ${{{v}}} 100; stroke-opacity: ${{{v} > 0 ? 1 : 0}}"/></svg>'
+            f'<span class="sv-knob-cap"><i></i></span>'
+            f'<span class="sv-knob-val" aria-hidden="true">${{{v}}}</span></div>'
+            f'<span class="sv-knob-label" aria-hidden="true">{ad}</span></div>')
+    return '<div class="sv-knob-grid">' + "".join(parts) + "</div>"
+
+
+_KNOB_JS = """
+const ADIM = 5, YAY = %d;
+const sinir = (v) => Math.max(0, Math.min(100, Math.round(v / ADIM) * ADIM));
+const deger = (k) => parseInt(k.querySelector('.sv-knob-dial').getAttribute('aria-valuenow'), 10) || 0;
+let bekleyen = {}, zaman = 0, teker = 0;
+function goster(k, v) {
+  const d = k.querySelector('.sv-knob-dial');
+  d.style.setProperty('--v', v);
+  d.setAttribute('aria-valuenow', v);
+  d.setAttribute('aria-valuetext', String(v));
+  k.querySelector('.sv-knob-val').textContent = v;
+  const f = k.querySelector('.sv-knob-fill');
+  f.style.strokeDasharray = v + ' 100';
+  f.style.strokeOpacity = v > 0 ? 1 : 0;
+  k.classList.toggle('is-on', v > 0);
+}
+function isle() {
+  clearTimeout(zaman);
+  zaman = 0;
+  if (!Object.keys(bekleyen).length) return;
+  props.value = Object.assign({}, props.value || {}, bekleyen);
+  bekleyen = {};
+}
+function ayarla(k, v, hemen) {
+  v = sinir(v);
+  if (v !== deger(k)) {
+    goster(k, v);
+    bekleyen[k.dataset.key] = v;
+  }
+  clearTimeout(zaman);
+  if (hemen) isle(); else zaman = setTimeout(isle, 450);
+}
+function acidan(d, e, onceki) {
+  const r = d.getBoundingClientRect();
+  const a = Math.atan2(e.clientX - (r.left + r.width / 2), (r.top + r.height / 2) - e.clientY) * 180 / Math.PI;
+  if (Math.abs(a) > YAY / 2) return onceki > 50 ? 100 : 0;  // alttaki boşluk: yakın uçta kal
+  return (a + YAY / 2) / YAY * 100;
+}
+element.addEventListener('pointerdown', (ev) => {
+  const d = ev.target.closest('.sv-knob-dial');
+  if (!d || ev.button > 0) return;
+  ev.preventDefault();
+  d.focus();
+  const k = d.closest('.sv-knob');
+  k.classList.add('is-drag');
+  try { d.setPointerCapture(ev.pointerId); } catch (e) { /* yok */ }
+  ayarla(k, acidan(d, ev, deger(k)), false);
+  clearTimeout(zaman);
+  const move = (e) => { ayarla(k, acidan(d, e, deger(k)), false); clearTimeout(zaman); };
+  const up = () => {
+    d.removeEventListener('pointermove', move);
+    d.removeEventListener('pointerup', up);
+    d.removeEventListener('pointercancel', up);
+    k.classList.remove('is-drag');
+    isle();
+  };
+  d.addEventListener('pointermove', move);
+  d.addEventListener('pointerup', up);
+  d.addEventListener('pointercancel', up);
+});
+element.addEventListener('keydown', (ev) => {
+  const d = ev.target.closest('.sv-knob-dial');
+  if (!d) return;
+  const k = d.closest('.sv-knob'), v = deger(k);
+  const rtl = getComputedStyle(d).direction === 'rtl';
+  const adim = { ArrowUp: ADIM, ArrowDown: -ADIM, ArrowRight: rtl ? -ADIM : ADIM, ArrowLeft: rtl ? ADIM : -ADIM,
+                 PageUp: 20, PageDown: -20 }[ev.key];
+  let n = adim === undefined ? null : v + adim;
+  if (ev.key === 'Home') n = 0;
+  if (ev.key === 'End') n = 100;
+  if (n === null) return;
+  ev.preventDefault();
+  ayarla(k, n, false);
+});
+element.addEventListener('wheel', (ev) => {
+  const d = ev.target.closest('.sv-knob-dial');
+  if (!d) return;
+  ev.preventDefault();
+  teker += ev.deltaY;
+  if (Math.abs(teker) < 30) return;
+  const k = d.closest('.sv-knob');
+  ayarla(k, deger(k) + (teker < 0 ? ADIM : -ADIM), false);
+  teker = 0;
+}, { passive: false });
+element.addEventListener('dblclick', (ev) => {
+  const d = ev.target.closest('.sv-knob-dial');
+  if (d) ayarla(d.closest('.sv-knob'), 0, true);
+});
+""" % FX_YAY
+
+
+# --- Onay penceresi (1.4.4) --------------------------------------------------------------------
+# Bütün onaylar sayfa içi şerit değil açılır penceredir (.sv-modal: ekranı örten yarı saydam katman +
+# ortada kutu). Esc ve arka plana tıklama = Vazgeç, odak pencerede kalır, kapanınca açan öğeye döner
+# (_MODAL_JS). Yıkıcı düğme kırmızı (.sv-modal-danger); güvenli düğme (Vazgeç) ilk odak.
+def _onay_penceresi(evet, metin=""):
+    with gr.Column(visible=False, elem_classes=["sv-modal"]) as kap:
+        with gr.Column(elem_classes=["sv-modal-box"]):
+            msg = gr.Markdown(metin, elem_classes=["sv-modal-text"])
+            with gr.Row(elem_classes=["sv-modal-actions"]):
+                no = gr.Button(t("Vazgeç"), scale=0, min_width=0, elem_classes=["sv-btn", "sv-modal-cancel"])
+                yes = gr.Button(evet, scale=0, min_width=0, elem_classes=["sv-btn", "sv-modal-danger"])
+    return SimpleNamespace(kap=kap, msg=msg, yes=yes, no=no)
 
 
 def _library_tab(demo):
     """Ses Kütüphanesi: kartlar (Hazır sesler | Seslerim), üretim ve efektler."""
-    lang = i18n.get_lang()  # bu sayfanın arayüz dili (gr.render sonradan da bu dilde çizer)
+    lang = i18n.get_lang()  # bu sayfanın arayüz dili
+    okuma = _okuma_varsayilan(lang)
     with gr.Row(equal_height=False, elem_classes=["sv-grid"]):
         with gr.Column(scale=7, min_width=340, elem_classes=["sv-frame"]):
-            _frame_bar([f"{_svg(_IC_LIB)}{t('Ses kütüphanesi')}", t("Türkçe")])
+            with gr.Row(elem_classes=["sv-frame-bar", "sv-frame-bar-row"]):
+                _html(f'<div class="sv-chips"><span class="sv-chip">{_svg(_IC_LIB)}{t("Ses kütüphanesi")}</span>'
+                      f'<span class="sv-chip sv-read-tag">{_svg(_IC_SPEAK)}{t("Okuma dili")}</span></div>',
+                      elem_classes=["sv-frame-chips"])
+                read_lang = gr.Dropdown(choices=_okuma_secenekleri(), value=okuma, label=t("Okuma dili"),
+                                        show_label=False, container=False, filterable=False, interactive=True,
+                                        scale=0, min_width=0, elem_classes=["sv-read-lang"])
+                _html(f'<span class="sv-chip sv-chip-dark">{_svg(_IC_LOCK)}{t("Yerel")}</span>',
+                      elem_classes=["sv-frame-lock"])
             with gr.Column(elem_classes=["sv-panel"]):
                 voices = gr.State(_voice_list())
                 selected = gr.State(RANDOM_VOICE)
@@ -2370,24 +3033,16 @@ def _library_tab(demo):
                 _head(None, t("Bir ses seçin"),
                       t("Kayıtlı bir sesle her üretimde aynı kişi konuşur. ▶ ile 3 saniyelik örneği dinleyin."),
                       step="1")
-                cards_slot = gr.Column(elem_classes=["sv-cards"])
-                lib_msg = gr.Markdown("", elem_classes=["sv-fine-md"])
-                with gr.Row(visible=False, elem_classes=["sv-confirm"]) as confirm_row:
-                    confirm_md = gr.Markdown()
-                    confirm_yes = gr.Button(t("Evet, sil"), size="sm", scale=0,
-                                            elem_classes=["sv-btn", "sv-mini", "sv-mini-danger"])
-                    confirm_no = gr.Button(t("Vazgeç"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
-                # Gradio 6 gr.Audio varsayılanı buttons=["download", "share"]; "share" sesi herkese açık
-                # Hugging Face Discussions'a yüklemeye çalışır (yerellik vaadiyle çelişir, Spaces dışında
-                # "Error" verir). Bu yüzden her gr.Audio'da yalnız "download" açık bırakılır.
-                sample = gr.Audio(label=t("Örnek dinleme (3 sn)"), type="filepath", interactive=False,
-                                  autoplay=True, buttons=["download"], elem_classes=["sv-audio", "sv-sample"])
+                cards = gr.HTML(_cards_html(voices.value, RANDOM_VOICE), js_on_load=_KART_JS,
+                                apply_default_css=False, elem_classes=["sv-cards"])
                 _html('<div class="sv-divider"></div>')
                 _head(None, t("Metninizi yazın"),
                       t("Kayıtlı seste duygu seçmeyin: ses “Devam” kipinde en yüksek benzerlikle sürer."), step="2")
-                text = gr.Textbox(label=t("Metin"), lines=5, max_length=kq.OGE_METIN_EN_FAZLA, value=t(_SAMPLE_TEXT),
-                                  placeholder=t("Seslendirilecek metni buraya yazın…"),
+                text = gr.Textbox(label=t("Metin"), lines=5, max_length=kq.OGE_METIN_EN_FAZLA,
+                                  value=t(_SAMPLE_TEXT, okuma), placeholder=_metin_ipucu(okuma),
+                                  rtl=okuma in OKUMA_SAGDAN_SOLA,
                                   info=t("Hangi dilde yazarsanız o dilde okur."), elem_classes=["sv-lang-hint"])
+                read_note = gr.Markdown("", elem_classes=["sv-fine-md", "sv-read-note"])
                 quality = gr.Radio(choices=_choices(QUALITY), value="Dengeli", label=t("Kalite"),
                                    elem_classes=["sv-emotion", "sv-plain"])
                 emotion = gr.Radio(choices=_choices(EMOTIONS), value="Nötr", label=t("Duygu / ton (isteğe bağlı)"),
@@ -2406,89 +3061,54 @@ def _library_tab(demo):
                 status = gr.Markdown(t("Hazır. Bir ses seçip metninizi yazın ve Üret'e basın."),
                                      elem_classes=["sv-status"])
                 report_button = _report_panel(lang)
+                # Gradio 6 gr.Audio varsayılanı buttons=["download", "share"]; "share" sesi herkese açık
+                # Hugging Face Discussions'a yüklemeye çalışır (yerellik vaadiyle çelişir, Spaces dışında
+                # "Error" verir). Bu yüzden her gr.Audio'da yalnız "download" açık bırakılır.
                 audio = gr.Audio(label=t("Üretilen ses (AI ile üretildi)"), type="filepath", interactive=False,
                                  buttons=["download"], elem_classes=["sv-audio"])
                 download = gr.DownloadButton(t("⬇ WAV indir"), variant="secondary",
                                              elem_classes=["sv-btn", "sv-btn-ghost"])
-                # Efektler sağ sütunun altında, kapalı başlıyordu; kullanıcı fark etmiyordu (1.4.1).
-                # Ses hazır olunca burada bir giriş çıkar: efekt ayarlarını açar ve oraya kaydırır.
+                # Ses hazır olunca burada bir giriş çıkar: efekt kartına kaydırır (1.4.1; 1.4.4'ten beri
+                # efekt ayarları hep açık, akordeon yok).
                 fx_jump = gr.Button(t("Efekt ekle"), visible=False, size="sm",
                                     elem_classes=["sv-btn", "sv-btn-soft", "sv-ic-fx", "sv-fx-jump"])
                 _html(_result_note())
             with gr.Column(elem_classes=["sv-card", "sv-fx"]):
-                _head(_IC_FX, t("Efektler"),
-                      t("Cızırtı, eski radyo, telefon, telsiz, oda yankısı ve megafon. Üretimden sonra uygulanır; "
-                        "ham ses değişmez. Ayar değiştikçe önizleme yenilenir."))
-                with gr.Accordion(t("Efekt ayarları"), open=False, elem_classes=["sv-acc"]) as fx_acc:
-                    fx_controls = []
-                    room = None
-                    for key, label in fx.EFFECTS.items():
-                        with gr.Row(elem_classes=["sv-fx-row"]):
-                            on = gr.Checkbox(label=t(label), value=False, scale=2, min_width=150)
-                            level = gr.Slider(0, 100, value=50, step=5, label=t("Yoğunluk"), scale=3, min_width=160)
-                        fx_controls += [on, level]
-                        if key == "oda":
-                            room = gr.Radio(choices=[(t(v[0]), k) for k, v in fx.ROOM_PRESETS.items()],
-                                            value="salon", label=t("Oda ön ayarı"),
-                                            elem_classes=["sv-emotion", "sv-plain"])
-                    fx_controls.append(room)
-                    fx_preset = gr.Button(t("Bu sese ön ayar olarak kaydet"), size="sm",
-                                          elem_classes=["sv-btn", "sv-mini"])
+                _head(_IC_FX, t("Efektler"), t("Üretilen sese uygulanır; 0 = kapalı."))
+                levels, room_value = _fx_values([])
+                fx_knobs = gr.HTML(levels, html_template=_fx_knobs_template(), js_on_load=_KNOB_JS,
+                                   apply_default_css=False, elem_classes=["sv-knobs"])
+                room = gr.Radio(choices=[(t(v[0]), k) for k, v in fx.ROOM_PRESETS.items()],
+                                value=room_value, label=t("Oda ön ayarı"), elem_classes=["sv-emotion", "sv-plain"])
+                fx_preset = gr.Button(t("Bu sese ön ayar olarak kaydet"), size="sm",
+                                      elem_classes=["sv-btn", "sv-mini"])
                 fx_status = gr.Markdown(t("Efekt kapalı; ham ses olduğu gibi kullanılıyor."),
                                         elem_classes=["sv-status"])
                 fx_audio = gr.Audio(label=t("Efektli ses (AI ile üretildi)"), type="filepath", interactive=False,
                                     buttons=["download"], elem_classes=["sv-audio"])
                 fx_download = gr.DownloadButton(t("⬇ Efektli WAV indir"), variant="secondary",
                                                 elem_classes=["sv-btn", "sv-btn-ghost"])
+    silme = _onay_penceresi(t("Evet, sil"))
 
+    fx_controls = [fx_knobs, room]
     select_outputs = [selected, mode_md, *fx_controls]
 
-    with cards_slot:
-        @gr.render(inputs=[voices, selected])
-        def _cards(items, current):
-            with i18n.use(lang):
-                _render_cards(items, current)
+    # Kartlar: ses listesi ya da seçim değişince (bu sekmeden ya da Ses Oluştur / Ses Klonlama'dan
+    # kaydedince) yeniden çizilir.
+    render = dict(fn=_in_lang(_cards_html, lang), inputs=[voices, selected], outputs=cards, queue=False,
+                  show_progress="hidden")
+    voices.change(**render)
+    selected.change(**render)
+    cards.click(kart_komut_ui, inputs=[emotion, text],
+                outputs=[*select_outputs, pending, silme.kap, silme.msg], queue=False, show_progress="hidden")
+    silme.yes.click(_in_lang(delete_voice_ui, lang), inputs=[pending, selected],
+                    outputs=[voices, selected, pending, silme.kap], show_progress="hidden").then(
+        select_voice_ui, inputs=[selected, emotion, text], outputs=select_outputs, show_progress="hidden")
+    silme.no.click(lambda: (None, gr.update(visible=False)), outputs=[pending, silme.kap], queue=False,
+                   show_progress="hidden")
 
-        def _render_cards(items, current):
-            hazir = [_RANDOM_CARD] + [v for v in items if v["hazir"]]
-            mine = [v for v in items if not v["hazir"]]
-            for title, group in ((t("Hazır sesler"), hazir), (t("Seslerim"), mine)):
-                _html(f'<div class="sv-group-title">{title}<span>{len(group)}</span></div>')
-                if not group:
-                    _html('<p class="sv-empty">' + t("Henüz kayıtlı sesiniz yok. “Ses Oluştur” sekmesinden "
-                                                     "seçimlerle tarif edin ya da kendi kaydınızı yükleyin.") + "</p>")
-                    continue
-                with gr.Row(elem_classes=["sv-vgrid"]):
-                    for v in group:
-                        is_sel = v["id"] == current
-                        with gr.Column(min_width=180, elem_classes=["sv-vcard"] + (["is-selected"] if is_sel else [])):
-                            _html(_card_html(v))
-                            with gr.Row(elem_classes=["sv-vcard-actions"]):
-                                pick = gr.Button(t("✓ Seçili") if is_sel else t("Seç"), size="sm", scale=0,
-                                                 elem_classes=["sv-btn", "sv-mini"] + (["sv-mini-dark"] if is_sel else []))
-                                pick.click(select_voice_ui, inputs=[gr.State(v["id"]), emotion, text],
-                                           outputs=select_outputs, show_progress="hidden")
-                                if v["ornek"]:
-                                    play = gr.Button(t("▶ Örnek"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
-                                    play.click(lambda p=v["ornek"]: p, outputs=[sample], queue=False)
-                                if v["id"] != RANDOM_VOICE:
-                                    copy = gr.Button(t("Kopyala"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
-                                    copy.click(copy_voice_ui, inputs=[gr.State(v["id"])],
-                                               outputs=[voices, selected, lib_msg]).then(
-                                        select_voice_ui, inputs=[selected, emotion, text], outputs=select_outputs)
-                                if not v["hazir"]:
-                                    remove = gr.Button(t("Sil"), size="sm", scale=0,
-                                                       elem_classes=["sv-btn", "sv-mini", "sv-mini-danger"])
-                                    ask = t("**{ad}** silinsin mi? Bu işlem geri alınamaz.", ad=escape(v["ad"]))
-                                    remove.click(
-                                        lambda vid=v["id"], msg=ask: (vid, gr.update(visible=True), msg),
-                                        outputs=[pending, confirm_row, confirm_md], queue=False)
-
-    confirm_yes.click(delete_voice_ui, inputs=[pending, selected],
-                      outputs=[voices, selected, lib_msg, pending, confirm_row]).then(
-        select_voice_ui, inputs=[selected, emotion, text], outputs=select_outputs)
-    confirm_no.click(lambda: (None, gr.update(visible=False)), outputs=[pending, confirm_row], queue=False)
-
+    read_lang.change(lambda kod, metin: okuma_dili_ui(kod, metin, lang), inputs=[read_lang, text],
+                     outputs=[text, read_note], queue=False, show_progress="hidden")
     for trigger in (text.change, emotion.change):
         trigger(_mode_info, inputs=[selected, emotion, text], outputs=mode_md, queue=False)
     demo.load(_in_lang(_mode_info, lang), inputs=[selected, emotion, text], outputs=mode_md)
@@ -2503,14 +3123,13 @@ def _library_tab(demo):
     generation.then(apply_effects_ui, inputs=fx_inputs, outputs=fx_outputs)
     generation.then(lambda a: gr.update(visible=bool(a)), inputs=audio, outputs=fx_jump, queue=False,
                     show_progress="hidden")
-    fx_jump.click(lambda: gr.Accordion(open=True), outputs=fx_acc, queue=False, show_progress="hidden",
-                  js=_FX_JUMP_JS)
+    fx_jump.click(None, js=_FX_JUMP_JS)
     for control in fx_controls:
-        event = control.release if isinstance(control, gr.Slider) else control.change
-        event(apply_effects_ui, inputs=fx_inputs, outputs=fx_outputs, show_progress="hidden")
-    fx_preset.click(save_fx_preset_ui, inputs=[selected, *fx_controls], outputs=fx_status)
-    queue_add.click(_in_lang(kuyruga_ekle_kutuphane_ui, lang), inputs=[text, emotion, quality, selected, *fx_controls],
-                    outputs=status, show_progress="hidden", concurrency_limit=None, concurrency_id="sv-kuyruk-islem")
+        control.change(apply_effects_ui, inputs=fx_inputs, outputs=fx_outputs, show_progress="hidden")
+    fx_preset.click(_in_lang(save_fx_preset_ui, lang), inputs=[selected, *fx_controls], show_progress="hidden")
+    queue_add.click(_bildirerek(kuyruga_ekle_kutuphane_ui, lang),
+                    inputs=[text, emotion, quality, selected, *fx_controls],
+                    show_progress="hidden", concurrency_limit=None, concurrency_id="sv-kuyruk-islem")
     return SimpleNamespace(voices=voices, selected=selected, emotion=emotion, text=text,
                            select_outputs=select_outputs)
 
@@ -2597,9 +3216,10 @@ def _design_subtab(lib, tabs):
                                                        type="filepath", interactive=False, buttons=[],
                                                        elem_classes=["sv-audio", "sv-cand-audio"]))
                             with gr.Row(elem_classes=["sv-cand-row"]):
-                                cand_seed.append(gr.Textbox(value=str(varsayilan), label=t("Seed"), max_lines=1,
-                                                            max_length=10, container=False, scale=0, min_width=0,
-                                                            elem_classes=["sv-seed"]))
+                                cand_seed.append(gr.Textbox(value=str(varsayilan),
+                                                            label=f"{t('Seed')} (0–{SEED_EN_FAZLA})", max_lines=1,
+                                                            max_length=len(str(SEED_EN_FAZLA)), container=False,
+                                                            scale=0, min_width=0, elem_classes=["sv-seed", "sv-seed-alan"]))
                                 cand_regen.append(gr.Button(t("Yeniden üret"), size="sm", scale=0, min_width=0,
                                                             elem_classes=["sv-btn", "sv-mini", "sv-cand-regen"]))
                                 cand_pick.append(gr.Button(t("Bunu seç"), size="sm", scale=0, min_width=0,
@@ -2614,8 +3234,7 @@ def _design_subtab(lib, tabs):
                     name = gr.Textbox(label=t("Ses adı"), placeholder=t("Örn. Gece Anlatıcısı"), max_length=60)
                     aciklama = gr.Textbox(label=t("Kısa açıklama (isteğe bağlı)"), max_length=160)
                     kategori = gr.Textbox(label=t("Kategori"), value=t("Masal"), max_length=40)
-                    save = gr.Button(t("Kaydet"), variant="primary", elem_classes=["sv-btn", "sv-btn-primary"])
-                save_md = gr.Markdown("", elem_classes=["sv-fine-md"])
+                    save = gr.Button(t("Kaydet"), variant="primary", elem_classes=["sv-btn", "sv-btn-primary", "sv-ic-save"])
 
     batch = gr.State(0)
     cands = gr.State({})
@@ -2695,8 +3314,9 @@ def _design_subtab(lib, tabs):
     for i, pbutton in enumerate(cand_pick):
         pbutton.click(lambda c, i=i: pick_candidate_ui(i, c), inputs=[cands],
                       outputs=[picked, save_group, picked_md], queue=False)
-    save.click(save_designed_ui, inputs=[name, aciklama, kategori, picked, cands],
-               outputs=[lib.voices, lib.selected, tabs, save_md]).then(
+    # Kaydedince Ses Kütüphanesi'ne geçilir; "Kaydedildi" anlık bildirimdir (1.4.4, kalıcı yazı değil).
+    save.click(_iletiyi_bildir(save_designed_ui, i18n.get_lang(), 3), inputs=[name, aciklama, kategori, picked, cands],
+               outputs=[lib.voices, lib.selected, tabs]).then(
         select_voice_ui, inputs=[lib.selected, lib.emotion, lib.text], outputs=lib.select_outputs)
     return rebuild_args
 
@@ -2786,11 +3406,16 @@ def _page_js(lang):
     document.documentElement.lang = lang;
     document.body.classList.toggle('sv-rtl', {json.dumps(i18n.is_rtl(lang))});
     document.title = {json.dumps(t("SesVer · Türkçe yerel ses üretimi"), ensure_ascii=False)};
+    // Dosya indirme alanının (.sv-dlfile) düğme yazısı bu sayfanın dilinde (CSS content: var(--sv-indir)).
+    document.documentElement.style.setProperty('--sv-indir', {json.dumps(json.dumps(t("İndir"), ensure_ascii=False), ensure_ascii=False)});
     const urls = performance.getEntriesByType('resource').map((r) => r.name)
         .concat([...document.querySelectorAll('script[src],link[href]')].map((e) => e.src || e.href));
     const core = urls.find((u) => /\\/assets\\/core-[^/]*\\.js/.test(u));
     if (core) import(core).then((m) => m.changeLocale && m.changeLocale(glang)).catch(() => {{}});
 {_TEK_OYNATICI_JS}
+{_SEKME_JS}
+{_MODAL_JS}
+{_SEED_JS}
 }}"""
 
 
@@ -3001,9 +3626,10 @@ def _clone_tab(lib, tabs):
                     label=t("Duygu / ton (isteğe bağlı, varsayılan: nötr)"),
                     elem_classes=["sv-emotion"],
                 )
-                _html('<p class="sv-fine">' + t("<b>İpucu:</b> Bir duygu seçmek, klonun orijinal sese "
-                                                "benzerliğini biraz azaltabilir. En sadık sonuç için "
-                                                "“Nötr” kalsın.") + "</p>")
+                # 1.4.4: benzerlik ipucu Ses Kütüphanesi'ndeki uyarıyla aynı kuralla parlak kırmızı.
+                _html('<p class="sv-fine sv-danger-note">' + t("<b>İpucu:</b> Bir duygu seçmek, klonun orijinal sese "
+                                                               "benzerliğini biraz azaltabilir. En sadık sonuç için "
+                                                               "“Nötr” kalsın.") + "</p>")
                 with gr.Row(elem_classes=["sv-actionbar"]):
                     _html('<div class="sv-hint">' + t("<b>Üret: en fazla 500 karakter.</b><br>"
                                                       "Kuyruğa ekle: 10.000 karaktere kadar.") + "</div>")
@@ -3013,13 +3639,14 @@ def _clone_tab(lib, tabs):
                         t("Klonla ve Üret"), variant="primary", scale=0, min_width=190,
                         elem_classes=["sv-btn", "sv-btn-primary"],
                     )
-                # 1.4.4: referansı Seslerim'e kaydetme (Dosya yükle'nin kuralları; bkz. clone_lib_check_ui).
+                # 1.4.4: referansı Seslerim'e kaydetme (Dosya yükle'nin kuralları; bkz. clone_lib_check_ui). Tur 2:
+                # akordeon değil, hep görünen bölüm (gizlenen/katlanan bölüm yok).
                 _html('<div class="sv-divider"></div>')
-                with gr.Accordion(t("Bu referansı Ses Kütüphanesi'ne kaydet"), open=False,
-                                  elem_classes=["sv-acc", "sv-clone-lib"]):
-                    gr.Markdown(t("Referans kayıt ve metni Seslerim'e kaydedilir; sonra Ses Kütüphanesi'nden "
-                                  "seçip tekrar kullanırsınız. Üretilen ses değil, referans kayıt saklanır. "
-                                  "Kütüphane için kayıt 8–20 saniye olmalı."), elem_classes=["sv-fine-md"])
+                with gr.Column(elem_classes=["sv-clone-lib"]):
+                    _head(_IC_LIB, t("Bu referansı Ses Kütüphanesi'ne kaydet"),
+                          escape(t("Referans kayıt ve metni Seslerim'e kaydedilir; sonra Ses Kütüphanesi'nden "
+                                   "seçip tekrar kullanırsınız. Üretilen ses değil, referans kayıt saklanır. "
+                                   "Kütüphane için kayıt 8–20 saniye olmalı.")))
                     cl_info = gr.Markdown(t("Önce bir referans ses yükleyin."), elem_classes=["sv-fine-md"])
                     with gr.Column(visible=False) as cl_range:
                         with gr.Row(elem_classes=["sv-sliders"]):
@@ -3043,8 +3670,7 @@ def _clone_tab(lib, tabs):
                         _html('<div class="sv-hint">' + t("<b>İzin kutucuğu zorunlu.</b><br>"
                                                           "İşaretlenmeden kaydedilemez.") + "</div>")
                         cl_save = gr.Button(t("Kaydet"), variant="primary", interactive=False, scale=0,
-                                            min_width=170, elem_classes=["sv-btn", "sv-btn-primary"])
-                    cl_msg = gr.Markdown("", elem_classes=["sv-fine-md"])
+                                            min_width=170, elem_classes=["sv-btn", "sv-btn-primary", "sv-ic-save"])
                     with gr.Row(visible=False) as cl_go:
                         gr.Button(t("Ses Kütüphanesi'ne git"), size="sm", scale=0, min_width=0,
                                   elem_classes=["sv-btn", "sv-mini"]).click(
@@ -3077,8 +3703,8 @@ def _clone_tab(lib, tabs):
         auto_transcribe, inputs=[c_reference], outputs=[c_prompt_text],
         concurrency_limit=1, show_progress="full",
     )
-    c_queue_add.click(_in_lang(kuyruga_ekle_klon_ui, i18n.get_lang()),
-                      inputs=[c_text, c_reference, c_emotion, c_prompt_text], outputs=c_status, show_progress="hidden",
+    c_queue_add.click(_bildirerek(kuyruga_ekle_klon_ui, i18n.get_lang()),
+                      inputs=[c_text, c_reference, c_emotion, c_prompt_text], show_progress="hidden",
                       concurrency_limit=None, concurrency_id="sv-kuyruk-islem")
 
     # Kütüphaneye kaydetme: referans her değiştiğinde (dosya yükleme, mikrofon kaydı bitti, temizleme) yeniden
@@ -3097,9 +3723,10 @@ def _clone_tab(lib, tabs):
     cl_transcribe.click(upload_transcribe_ui, inputs=cl_prepared, outputs=[cl_text, cl_transcribe_md],
                         concurrency_limit=1, show_progress="full", api_visibility="private")
     cl_consent.change(lambda v: gr.update(interactive=bool(v)), inputs=cl_consent, outputs=cl_save, queue=False)
-    cl_save.click(save_clone_ref_ui,
+    # "Kaydedildi" anlık bildirimdir (1.4.4); sekme değişmez, "Ses Kütüphanesi'ne git" düğmesi kalır.
+    cl_save.click(_iletiyi_bildir(save_clone_ref_ui, i18n.get_lang(), 2),
                   inputs=[cl_prepared, c_prompt_text, cl_text, cl_long, cl_name, cl_desc, cl_cat, cl_consent],
-                  outputs=[lib.voices, lib.selected, cl_msg, cl_go], api_visibility="private").success(
+                  outputs=[lib.voices, lib.selected, cl_go], api_visibility="private").success(
         select_voice_ui, inputs=[lib.selected, lib.emotion, lib.text], outputs=lib.select_outputs)
 
 
@@ -3231,12 +3858,11 @@ def _fast_generate_ui(text, speed, seed, want_srt, lang):
     if not seed:
         seed = None
     else:
-        try:
-            seed = int(seed)
-        except (TypeError, ValueError):
-            seed = -1
-        if seed < 0:
-            raise gr.Error(t("Seed sıfır ya da pozitif bir tam sayı olmalı.", lang))
+        # 1.4.4: Ses Oluştur adaylarıyla aynı aralık (0..SEED_EN_FAZLA). EMA Lightning'in kendi sınırı yok
+        # (negatif olmayan tam sayı; parça seed'i (seed * 1_000_003 + i) % 2**63), bu yüzden aynı aralık.
+        seed = seed_coz(seed)
+        if seed is None:
+            raise gr.Error(t("Seed 0 ile {en_fazla} arasında bir tam sayı olmalı.", lang, en_fazla=SEED_EN_FAZLA))
     if not ema_motor.ema_status().ready:
         raise gr.Error(t("Hızlı Mod kurulu değil. Önce “Hızlı Mod'u indir” düğmesine basın.", lang))
     started = perf_counter()
@@ -3314,9 +3940,12 @@ def _fast_tab():
                                         placeholder=t("Okunacak Türkçe metni yazın…"))
                     with gr.Row():
                         f_speed = gr.Slider(0.5, 2.0, value=1.0, step=0.05, label=t("Konuşma hızı"))
-                        # gr.Number boşken 0 gösterip 0 gönderiyor; "boş = rastgele" için metin kutusu.
-                        f_seed = gr.Textbox(value="", max_lines=1, label=t("Seed (isteğe bağlı)"),
-                                            info=t("Boş bırakılırsa her seferinde farklı bir okuma."))
+                        # gr.Number boşken 0 gösterip 0 gönderiyor; "boş = rastgele" için metin kutusu. 1.4.4: yalnız
+                        # rakam, 0..SEED_EN_FAZLA (_SEED_JS); sınır etikette.
+                        f_seed = gr.Textbox(value="", max_lines=1, max_length=len(str(SEED_EN_FAZLA)),
+                                            label=f"{t('Seed (isteğe bağlı)')} · 0–{SEED_EN_FAZLA}",
+                                            info=t("Boş bırakılırsa her seferinde farklı bir okuma."),
+                                            elem_classes=["sv-seed-alan"])
                     f_srt = gr.Checkbox(value=False, label=t("Altyazı (SRT) dosyası da oluştur"))
                     with gr.Row(elem_classes=["sv-actionbar"]):
                         _html('<div class="sv-hint">' + t("<b>Yalnız Türkçe.</b><br>"
@@ -3327,13 +3956,6 @@ def _fast_tab():
                     with gr.Row():
                         remove = gr.Button(t("Hızlı Mod'u kaldır"), size="sm", scale=0,
                                            elem_classes=["sv-btn", "sv-mini"])
-                    with gr.Row(visible=False) as confirm_row:
-                        _html('<p class="sv-fine">' + t(
-                            "Model dosyaları (~34 MB) ve Hızlı Mod paketleri silinecek. Ürettiğiniz sesler "
-                            "kalır.") + "</p>")
-                        confirm_yes = gr.Button(t("Evet, kaldır"), size="sm", scale=0,
-                                                elem_classes=["sv-btn", "sv-mini", "sv-mini-danger"])
-                        confirm_no = gr.Button(t("Vazgeç"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
                 setup_status = gr.Markdown("", elem_classes=["sv-fine-md"])
         with gr.Column(scale=5, min_width=300, elem_classes=["sv-side"]):
             with gr.Column(elem_classes=["sv-card"]):
@@ -3344,8 +3966,12 @@ def _fast_tab():
                                    buttons=["download"], elem_classes=["sv-audio"])
                 f_download = gr.DownloadButton(t("⬇ WAV indir"), variant="secondary",
                                                elem_classes=["sv-btn", "sv-btn-ghost"])
-                f_srt_file = gr.File(label=t("Altyazı (SRT)"), visible=False, interactive=False)
+                f_srt_file = gr.File(label=t("Altyazı (SRT)"), visible=False, interactive=False,
+                                     elem_classes=["sv-dlfile"])
                 _html(_result_note())
+    kaldir = _onay_penceresi(t("Evet, kaldır"), t("Model dosyaları (~34 MB) ve Hızlı Mod paketleri silinecek. "
+                                                  "Ürettiğiniz sesler kalır."))
+    confirm_row, confirm_yes, confirm_no = kaldir.kap, kaldir.yes, kaldir.no
 
     views = [setup_col, ready_col]
 
@@ -3634,19 +4260,21 @@ def _report_panel(lang, visible=False):
     button = gr.Button(t("Hata raporu gönder"), size="sm", visible=visible,
                        elem_classes=["sv-btn", "sv-mini", "sv-report-btn"])
     report = gr.State(None)
-    with gr.Column(visible=False, elem_classes=["sv-report"]) as box:
-        consent, details = hata_raporu.consent_text()
-        gr.Markdown(f"**{consent}** {details}", elem_classes=["sv-report-consent"])
-        prev = gr.Checkbox(label=t("Önceki oturumun günlüğünü de ekle"), value=False, visible=False)
-        text = gr.Textbox(label=t("Rapor önizlemesi"), lines=12, max_lines=12, interactive=False,
-                          elem_classes=["sv-report-text"])
-        with gr.Row(elem_classes=["sv-report-actions"]):
-            mail = gr.Button(t("E-posta uygulamasında aç"), size="sm", scale=0,
-                             elem_classes=["sv-btn", "sv-mini", "sv-mini-dark"])
-            copy = gr.Button(t("Panoya kopyala"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
-            cancel = gr.Button(t("Vazgeç"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
-        gr.Markdown(hata_raporu.recipient_text(f"**{hata_raporu.DESTEK_EPOSTA}**"), elem_classes=["sv-fine-md"])
-        msg = gr.Markdown("", elem_classes=["sv-fine-md"])
+    # 1.4.4: önizleme ve onay sayfa içi kutu değil, açılır penceredir (bkz. _onay_penceresi / _MODAL_JS).
+    with gr.Column(visible=False, elem_classes=["sv-modal"]) as box:
+        with gr.Column(elem_classes=["sv-modal-box", "sv-report"]):
+            consent, details = hata_raporu.consent_text()
+            gr.Markdown(f"**{consent}** {details}", elem_classes=["sv-report-consent", "sv-modal-text"])
+            prev = gr.Checkbox(label=t("Önceki oturumun günlüğünü de ekle"), value=False, visible=False)
+            text = gr.Textbox(label=t("Rapor önizlemesi"), lines=12, max_lines=12, interactive=False,
+                              elem_classes=["sv-report-text"])
+            with gr.Row(elem_classes=["sv-report-actions"]):
+                mail = gr.Button(t("E-posta uygulamasında aç"), size="sm", scale=0,
+                                 elem_classes=["sv-btn", "sv-mini", "sv-mini-dark"])
+                copy = gr.Button(t("Panoya kopyala"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
+                cancel = gr.Button(t("Vazgeç"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini", "sv-modal-cancel"])
+            gr.Markdown(hata_raporu.recipient_text(f"**{hata_raporu.DESTEK_EPOSTA}**"), elem_classes=["sv-fine-md"])
+            msg = gr.Markdown("", elem_classes=["sv-fine-md"])
     button.click(_in_lang(lambda: report_open_ui(), lang), outputs=[box, prev, text, report, msg],
                  show_progress="minimal")
     prev.input(_in_lang(report_rebuild_ui, lang), inputs=prev, outputs=[text, report], show_progress="minimal")
@@ -3748,12 +4376,12 @@ def _settings_tab():
                 update_check = gr.Checkbox(
                     label=t("Açılışta güncellemeleri denetle"), value=guncelleme.ayar_acik_mi(),
                     elem_classes=["sv-update-toggle"])
-                update_msg = gr.Markdown("", elem_classes=["sv-fine-md"])
                 update_now = gr.Button(t("Güncellemeleri şimdi denetle"), size="sm",
                                        elem_classes=["sv-btn", "sv-btn-soft", "sv-ic-refresh", "sv-update-now"])
                 update_result = _html("", visible=False, elem_classes=["sv-update-result"])
-    update_check.input(_in_lang(_update_toggle_ui, lang), inputs=update_check, outputs=update_msg,
-                       queue=False, show_progress="hidden")
+    # "Kaydedildi: …" anlık bildirimdir (1.4.4), kutunun altında kalıcı yazı değil. Bildirim kuyruk ister.
+    update_check.input(_bildirerek(_update_toggle_ui, lang), inputs=update_check,
+                       show_progress="hidden", concurrency_limit=None, concurrency_id="sv-ayar")
     # trigger_mode="once": istek sürerken yeni tıklama yok sayılır; ayrıca sunucuda tek uçuş.
     update_now.click(_update_check_now_ui(lang), outputs=[update_now, update_result], trigger_mode="once",
                      concurrency_limit=1, concurrency_id="sv-guncelleme-elle", show_progress="hidden",
@@ -4141,34 +4769,36 @@ def _voice_choices():
 def _queue_tab(lang, lib):
     """Kuyruk görünümü (taslak A): solda geniş liste, sağda şu an / kuyruğa ekle / gece boyunca.
     İçe aktarma önizlemesi (taslak D) aynı görünümde açılan kart. Olaylar _queue_wiring'de."""
-    with gr.Column(visible=False, elem_classes=["sv-card", "sv-import"]) as ice_col:
-        with gr.Row(elem_classes=["sv-import-top"]):
-            _head(_IC_UPLOAD, t("Dosyadan içe aktar"),
-                  t("Önizleme: onaylamadan kuyruğa hiçbir şey eklenmez. Dosya yalnız bu bilgisayarda okunur."))
-            ice_close = gr.Button(t("✕ Kapat"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
-        ice_file = gr.File(label=t("TXT ya da CSV dosyası"), file_types=[".txt", ".csv"], type="filepath",
-                           elem_classes=["sv-file"])
-        with gr.Row(elem_classes=["sv-import-cols"]):
-            ice_voice = gr.Dropdown(choices=_voice_choices(), value=RANDOM_VOICE, filterable=False,
-                                    label=t("Varsayılan ses (sütunu boş satırlar)"), min_width=200)
-            ice_emotion = gr.Dropdown(choices=_choices(EMOTIONS), value="Nötr", label=t("Duygu"),
-                                      filterable=False, min_width=150)
-            ice_quality = gr.Dropdown(choices=_choices(QUALITY), value="Dengeli", label=t("Kalite"),
-                                      filterable=False, min_width=150)
-            ice_mode = gr.Radio(choices=[(t("Tamamı tek öğe"), "tek"), (t("Her paragraf ayrı öğe"), "paragraf")],
-                                value="paragraf", label=t("TXT dosyasında"), min_width=220,
-                                elem_classes=["sv-emotion", "sv-plain"])
-        ice_view = _html("")
-        _html('<p class="sv-fine">' + t("<b>Reddedilen satırlar</b> eklenmez; dosyayı düzeltip yeniden "
-                                        "yükleyebilirsiniz. Sütun adları Türkçe ya da İngilizce olabilir "
-                                        "(metin/text, ses/voice, duygu/emotion, kalite/quality).") + "</p>")
-        with gr.Row(elem_classes=["sv-actionbar"]):
-            _html('<div class="sv-hint">' + t("Uzun öğeler cümle sonlarından en fazla 500 karakterlik "
-                                              "parçalara bölünür, sonunda tek WAV olur.") + "</div>")
-            ice_cancel = gr.Button(t("Vazgeç"), scale=0, min_width=120, elem_classes=["sv-btn", "sv-btn-queue",
-                                                                                      "sv-no-ic"])
-            ice_add = gr.Button(t("Kuyruğa ekle"), variant="primary", interactive=False, scale=0, min_width=200,
-                                elem_classes=["sv-btn", "sv-btn-primary", "sv-ic-plus"])
+    # 1.4.4: içe aktarma önizlemesi (onaylamadan hiçbir şey eklenmez) açılır pencerede; liste arkada kalır.
+    with gr.Column(visible=False, elem_classes=["sv-modal"]) as ice_col:
+        with gr.Column(elem_classes=["sv-modal-box", "sv-modal-wide", "sv-import"]):
+            with gr.Row(elem_classes=["sv-import-top"]):
+                _head(_IC_UPLOAD, t("Dosyadan içe aktar"),
+                      t("Önizleme: onaylamadan kuyruğa hiçbir şey eklenmez. Dosya yalnız bu bilgisayarda okunur."))
+                ice_close = gr.Button(t("✕ Kapat"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
+            ice_file = gr.File(label=t("TXT ya da CSV dosyası"), file_types=[".txt", ".csv"], type="filepath",
+                               elem_classes=["sv-file"])
+            with gr.Row(elem_classes=["sv-import-cols"]):
+                ice_voice = gr.Dropdown(choices=_voice_choices(), value=RANDOM_VOICE, filterable=False,
+                                        label=t("Varsayılan ses (sütunu boş satırlar)"), min_width=200)
+                ice_emotion = gr.Dropdown(choices=_choices(EMOTIONS), value="Nötr", label=t("Duygu"),
+                                          filterable=False, min_width=150)
+                ice_quality = gr.Dropdown(choices=_choices(QUALITY), value="Dengeli", label=t("Kalite"),
+                                          filterable=False, min_width=150)
+                ice_mode = gr.Radio(choices=[(t("Tamamı tek öğe"), "tek"), (t("Her paragraf ayrı öğe"), "paragraf")],
+                                    value="paragraf", label=t("TXT dosyasında"), min_width=220,
+                                    elem_classes=["sv-emotion", "sv-plain"])
+            ice_view = _html("")
+            _html('<p class="sv-fine">' + t("<b>Reddedilen satırlar</b> eklenmez; dosyayı düzeltip yeniden "
+                                            "yükleyebilirsiniz. Sütun adları Türkçe ya da İngilizce olabilir "
+                                            "(metin/text, ses/voice, duygu/emotion, kalite/quality).") + "</p>")
+            with gr.Row(elem_classes=["sv-actionbar"]):
+                _html('<div class="sv-hint">' + t("Uzun öğeler cümle sonlarından en fazla 500 karakterlik "
+                                                  "parçalara bölünür, sonunda tek WAV olur.") + "</div>")
+                ice_cancel = gr.Button(t("Vazgeç"), scale=0, min_width=120,
+                                       elem_classes=["sv-btn", "sv-btn-queue", "sv-no-ic", "sv-modal-cancel"])
+                ice_add = gr.Button(t("Kuyruğa ekle"), variant="primary", interactive=False, scale=0, min_width=200,
+                                    elem_classes=["sv-btn", "sv-btn-primary", "sv-ic-plus"])
 
     with gr.Row(equal_height=False, elem_classes=["sv-grid"]) as main_grid:
         with gr.Column(scale=7, min_width=340, elem_classes=["sv-frame"]):
@@ -4178,12 +4808,6 @@ def _queue_tab(lang, lib):
                       t("Öğeler sırayla üretilir. Biri hata verirse kuyruk durmaz, sonrakine geçer."))
                 listing = gr.HTML("", js_on_load=qa.LISTE_JS, apply_default_css=False,
                                   elem_classes=["sv-qlist-wrap"])
-                with gr.Row(visible=False, elem_classes=["sv-confirm"]) as confirm_row:
-                    _html('<p class="sv-fine">' + t("Kuyruk boşaltılsın mı? Liste ve referans kopyaları silinir; "
-                                                    "üretilmiş ses dosyaları klasörde kalır.") + "</p>")
-                    confirm_yes = gr.Button(t("Evet, boşalt"), size="sm", scale=0,
-                                            elem_classes=["sv-btn", "sv-mini", "sv-mini-danger"])
-                    confirm_no = gr.Button(t("Vazgeç"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
                 with gr.Row(elem_classes=["sv-actionbar", "sv-qactions"]):
                     _html('<div class="sv-hint">' + t("<b>Durdur:</b> şu anki parça bitince durur.<br>"
                                                       "Kalan öğeler kaybolmaz; “Devam et” ile sürer.") + "</div>")
@@ -4213,6 +4837,9 @@ def _queue_tab(lang, lib):
                 night = _html("")
                 folder_btn = gr.Button(t("Klasörü aç · ozet.txt"), visible=False,
                                        elem_classes=["sv-btn", "sv-btn-ghost"])
+    bosalt = _onay_penceresi(t("Evet, boşalt"), t("Kuyruk boşaltılsın mı? Liste ve referans kopyaları silinir; "
+                                                  "üretilmiş ses dosyaları klasörde kalır."))
+    confirm_row, confirm_yes, confirm_no = bosalt.kap, bosalt.yes, bosalt.no
     return SimpleNamespace(
         ice_col=ice_col, ice_close=ice_close, ice_file=ice_file, ice_voice=ice_voice,
         ice_emotion=ice_emotion, ice_quality=ice_quality, ice_mode=ice_mode, ice_view=ice_view,
@@ -4305,7 +4932,8 @@ def _queue_wiring(demo, lang, q, queue_btn, banner, banner_html, banner_go, bann
         with i18n.use(lang):
             choices = _voice_choices()
         value = selected if any(v == selected for _, v in choices) else RANDOM_VOICE
-        return gr.update(visible=True), gr.update(visible=False), gr.update(choices=choices, value=value)
+        # 1.4.4: önizleme açılır pencerede; arkadaki liste gizlenmez (main_grid olduğu gibi kalır).
+        return gr.update(visible=True), gr.update(), gr.update(choices=choices, value=value)
 
     def ice_close():
         return (gr.update(visible=False), gr.update(visible=True), None, "",

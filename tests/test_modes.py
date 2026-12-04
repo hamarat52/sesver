@@ -361,7 +361,8 @@ class CandidateSeedTests(unittest.TestCase):
         comps = demo.config["components"]
         seeds = [c["props"] for c in comps if "sv-seed" in (c["props"].get("elem_classes") or [])]
         self.assertEqual([s["value"] for s in seeds[:4]], ["11", "22", "33", "44"])  # TR sayfası
-        self.assertTrue(all(s["label"] == "Seed" and s["max_length"] == 10 for s in seeds[:4]))
+        self.assertTrue(all(s["label"] == f"Seed (0–{app.SEED_EN_FAZLA})"
+                            and s["max_length"] == len(str(app.SEED_EN_FAZLA)) for s in seeds[:4]))
         regen = [c for c in comps if "sv-cand-regen" in (c["props"].get("elem_classes") or [])]
         self.assertEqual(len(regen) % 4, 0)
         self.assertEqual(regen[0]["props"]["value"], "Yeniden üret")

@@ -453,6 +453,10 @@ def _run_window(server):
 
     _check_webview_backend(webview)
     webview.settings["ALLOW_DOWNLOADS"] = True  # "WAV indir" düğmeleri için
+    # target="_blank" bağlantılar (sol üstteki marka → hamaratlabs.com, güncelleme bildirimindeki Release
+    # sayfası) pencerenin içinde değil kullanıcının varsayılan tarayıcısında açılır (pywebview varsayılanı;
+    # 1.4.4'ten beri bilerek açık yazılır). Sayfaya ayrıca URL açtıran bir js_api yöntemi YOK.
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
     api = ReportApi()  # kapalı başlar; yalnız başlatma hatası ekranı açar (bkz. _load_ui)
     window = webview.create_window(
         "SesVer", html=_LOADING_HTML.replace("{opening}", html.escape(t("SesVer açılıyor…"))),

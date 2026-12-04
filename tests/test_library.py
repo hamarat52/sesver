@@ -111,13 +111,27 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(v["hazir"])
         self.assertEqual((self.root / "hazir" / "masalci" / "ref.wav").read_bytes(), before["ref.wav"])
 
-    def test_effect_preset_saved_only_on_own_voice(self):
+    def test_effect_preset_saved_on_own_and_shipped_voice(self):
         own = self.save()
         vl.update_effects(own["id"], [{"ad": "telefon", "yogunluk": 60}], root=self.root)
         self.assertEqual(vl.get_voice(own["id"], self.root)["varsayilan_efektler"], [{"ad": "telefon", "yogunluk": 60}])
-        self.save(ad="Hazır", voice_id="hazir-ses", hazir=True)
+        # 1.4.4 tur 2: hazır seste de kopyalamadan saklanır; hazır ses klasörüne dokunulmaz (repoyla gelir),
+        # ön ayar Seslerim'deki .hazir-efektler.json'a yazılır.
+        hazir = self.save(ad="Hazır", voice_id="hazir-ses", hazir=True)
+        ses_json = Path(hazir["_dir"]) / "ses.json"
+        once = ses_json.read_bytes()
+        vl.update_effects("hazir-ses", [{"ad": "oda", "yogunluk": 30}], root=self.root)
+        self.assertEqual(ses_json.read_bytes(), once)
+        self.assertEqual(vl.get_voice("hazir-ses", self.root)["varsayilan_efektler"], [{"ad": "oda", "yogunluk": 30}])
+        self.assertTrue((vl.seslerim_dir(self.root) / ".hazir-efektler.json").is_file())
+        # Boş liste de saklanır ("efektsiz"); liste sesleri arasında bu dosya ses sayılmaz.
+        vl.update_effects("hazir-ses", [], root=self.root)
+        self.assertEqual(vl.get_voice("hazir-ses", self.root)["varsayilan_efektler"], [])
+        self.assertEqual(ses_json.read_bytes(), once)
+        self.assertEqual([v["id"] for v in vl.list_voices(self.root)].count("hazir-ses"), 1)
+        self.assertEqual(len(vl.list_voices(self.root)), 2)
         with self.assertRaises(vl.VoiceError):
-            vl.update_effects("hazir-ses", [], root=self.root)
+            vl.update_effects("yok-boyle-ses", [], root=self.root)
 
     def test_path_traversal_ids_rejected(self):
         for bad in ("../x", "a/b", "", "X"):

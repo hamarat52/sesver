@@ -153,6 +153,10 @@ def _voice_from_dir(path, hazir):
         except PermissionError:
             # Elle yanlış yere konmuş gerçek kişi sesi hazır gibi gösterilmez.
             return None
+        # Kullanıcının bu hazır sese kaydettiği efekt ön ayarı (varsa) repodakinin yerine geçer.
+        ozel = _hazir_efektler(path.parent.parent)
+        if path.name in ozel:
+            meta["varsayilan_efektler"] = list(ozel[path.name])
     sample = path / "ornek.wav"
     meta.update(_dir=str(path), ref_wav=str(ref_wav), ref_text=text,
                 ornek=str(sample) if sample.is_file() else str(ref_wav))
@@ -271,7 +275,7 @@ def delete_voice(voice_id, root=None):
     """Yalnız Seslerim altındaki sesler silinebilir; hazır sesler korunur."""
     _check_id(voice_id)
     if (hazir_dir(root) / voice_id).exists():
-        raise VoiceError("Hazır sesler silinemez; kopyalayıp kopyasını düzenleyebilirsiniz.")
+        raise VoiceError("Hazır sesler silinemez.")  # 1.4.4 tur 2: Kopyala yok
     path = (seslerim_dir(root) / voice_id).resolve()
     base = seslerim_dir(root).resolve()
     if path.parent != base or not path.is_dir():
@@ -285,13 +289,35 @@ def delete_voice(voice_id, root=None):
     shutil.rmtree(path)
 
 
+def _hazir_efekt_yolu(root=None):
+    """Hazır seslerin kullanıcıya özel efekt ön ayarları (1.4.4). Hazır ses klasörleri repoyla gelir ve
+    değişmez; ön ayar kişisel Seslerim klasöründe (git dışı) ses kimliğine göre saklanır."""
+    return seslerim_dir(root) / ".hazir-efektler.json"
+
+
+def _hazir_efektler(root=None):
+    try:
+        data = json.loads(_hazir_efekt_yolu(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, list)} if isinstance(data, dict) else {}
+
+
 def update_effects(voice_id, efektler, root=None):
-    """Sese efekt ön ayarı yazar; hazır seslerde önce kopyalamak gerekir."""
+    """Sese efekt ön ayarı yazar. Kişisel seste ses.json'a; hazır seste (1.4.4, kopyalamadan) kullanıcıya
+    özel .hazir-efektler.json'a: hazır ses dosyalarına dokunulmaz (boş liste de saklanır: "efektsiz")."""
     voice = get_voice(voice_id, root)
     if not voice:
         raise VoiceError("Ses bulunamadı.")
     if voice["hazir"]:
-        raise VoiceError("Hazır seslerin ön ayarı değiştirilemez; önce sesi kopyalayın.")
+        data = _hazir_efektler(root)
+        data[voice_id] = list(efektler or [])
+        path = _hazir_efekt_yolu(root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        return get_voice(voice_id, root)
     path = Path(voice["_dir"]) / "ses.json"
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw["varsayilan_efektler"] = list(efektler or [])

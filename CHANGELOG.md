@@ -2,9 +2,22 @@
 
 ## 1.4.4 (2026-12-04)
 
-- Ses Klonlama'dan kütüphaneye kaydetme: klonladığınız referans kaydı ad verip doğrudan Ses Kütüphanesi'ne (Seslerim) kaydedebilirsiniz; üretilen sesi indirip Ses Oluştur → Dosya yükle'ye yeniden yüklemeniz gerekmez. "Klonla ve Üret"in altındaki **Bu referansı Ses Kütüphanesi'ne kaydet** bölümünü açın. Kaydedilen, klonun ürettiği ses değil referans kayıt ve metnidir (klondan klon kaliteyi düşürür).
+- Ses Klonlama'dan kütüphaneye kaydetme: klonladığınız referans kaydı ad verip doğrudan Ses Kütüphanesi'ne (Seslerim) kaydedebilirsiniz; üretilen sesi indirip Ses Oluştur → Dosya yükle'ye yeniden yüklemeniz gerekmez. "Klonla ve Üret"in altındaki **Bu referansı Ses Kütüphanesi'ne kaydet** bölümünü kullanın. Kaydedilen, klonun ürettiği ses değil referans kayıt ve metnidir (klondan klon kaliteyi düşürür).
 - Dosya yükle ile aynı kurallar geçerli: izin kutucuğu, boş olmayan referans metni (2. adım), ses adı ve 8–20 sn. Referans 8 sn'den kısaysa bölüm nedenini ve ne yapacağınızı söyler; klonlamak için aynı kayıt yine kullanılabilir. 20 sn'den uzunsa kullanılacak 8–20 sn'lik aralığı seçip o aralığın metnini yazarsınız (Otomatik yazıya dök burada da çalışır).
 - Kaydedince sekmedeki metin, referans ve üretilen ses yerinde kalır; yeni ses Seslerim'de seçili olur, **Ses Kütüphanesi'ne git** ile geçebilirsiniz.
+- Ses kartları: kartın herhangi bir yerine tıklayınca (ya da Tab ile gelip Enter/Boşluk) ses seçilir; "Seç" düğmesi kalktı, seçili kart koyu çerçeve ve onay işaretiyle belli olur. Örnek ses kartın sağ üstündeki oynat simgesiyle çalar (çalarken durdur simgesi); aynı anda tek ses kuralı geçerli. Kendi seslerinizde silme simgesi de sağ üstte.
+- Hazır seslerdeki "Kopyala" düğmesi kalktı: efekt ön ayarını hazır sese de doğrudan kaydedebilirsiniz (hazır ses dosyaları değişmez; ayar Seslerim klasöründe saklanır).
+- Efektler: açıklama tek satır; aç/kapa kutucukları ve "Efekt ayarları" kutusu kalktı, ayarlar hep görünür. Her efekt fiziksel cihazlardaki gibi döner bir düğme: sürükleyin, fare tekerleğini ya da ok tuşlarını kullanın (Home = 0, End = 100, çift tıklama = 0). Her efekt 0'dan başlar; 0 = uygulanmaz. Değer 0'dan büyükken ses işleme eskisiyle aynı.
+- Ses Kütüphanesi başlığındaki dil etiketi artık **Okuma dili** seçicisi (modelin desteklediği 30 dil). Model dili metinden kendisi anlar; seçim metin kutusundaki örneği ve ipucunu o dile çevirir, Arapça ve İbranice'de kutu sağdan başlar. Türkçe dışında bir dil seçilince Hızlı Mod'un yalnız Türkçe okuduğu yazılır.
+- Üst sekmeler arasında geçerken koyu seçim kutusu yeni sekmeye kayar (hareket azaltma açıksa anında).
+- Duygu seçince çıkan "sesin benzerliğini biraz azaltır" uyarısı kırmızı (Ses Klonlama'daki aynı ipucu da).
+- "Kuyruğa eklendi", "Ses silindi.", "Kaydedildi" gibi iletiler birkaç saniyelik bildirim olarak çıkıp kaybolur; artık Sonuç kartında üretilen sesin üstünde kalmıyor.
+- Onaylar (ses silme, kuyruğu boşaltma, Hızlı Mod'u kaldırma) ve dosyadan içe aktarma önizlemesi açılır pencerede. Esc ya da Vazgeç kapatır, silme düğmesi kırmızı.
+- Sol üstteki "SESVER by HamaratLabs" tıklanınca hamaratlabs.com varsayılan tarayıcınızda açılır.
+- Seed alanları (Ses Oluştur adayları ve Hızlı Mod) yalnız rakam kabul eder; 0'ın altı ve üst sınırın (4294967295) üstü yazılamaz, sınır alanın etiketinde görünür. Hızlı Mod'da boş bırakmak yine her seferinde farklı okuma demek.
+- Hızlı Mod altyazı (SRT) indirme alanı: dosya adı tam okunur, yanında açık bir **İndir** düğmesi var.
+- Ses Klonlama'daki "Bu referansı Ses Kütüphanesi'ne kaydet" bölümü artık kapalı kutu değil, hep görünür; Kaydet düğmesinde kaydetme simgesi var.
+- Ayarlar simgesi dişli çark oldu.
 
 ## 1.4.3 (2026-11-30)
 

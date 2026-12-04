@@ -68,19 +68,20 @@ class GeriBildirimTests(unittest.TestCase):
         tr = next(c for c in girisler if c["props"]["value"] == "Efekt ekle")
         tiklama = [f for f in self.demo.fns.values() if (tr["id"], "click") in [tuple(x) for x in f.targets]]
         self.assertEqual(len(tiklama), 1)
-        acilan = tiklama[0].fn()
-        self.assertIsInstance(acilan, app.gr.Accordion)
-        self.assertIs(acilan.open, True)
+        # 1.4.4 tur 2: akordeon yok (ayarlar hep görünür); tıklama yalnız tarayıcıda efektlere kaydırıp
+        # ilk düğmeye odaklanır, sunucuya gitmez.
+        self.assertIsNone(tiklama[0].fn)
         self.assertIn("scrollIntoView", tiklama[0].js)
         self.assertIn(".sv-fx", tiklama[0].js)
+        self.assertIn(".sv-knob-dial", tiklama[0].js)
         # Üretimden sonra görünürlük ses dosyasına bağlı.
         gorunur = [f for f in self.demo.fns.values() if tr["id"] in [o._id for o in f.outputs]
                    and f.fn is not None and f is not tiklama[0]]
         self.assertTrue(gorunur)
         self.assertEqual(gorunur[0].fn("/x/ses.wav"), app.gr.update(visible=True))
         self.assertEqual(gorunur[0].fn(None), app.gr.update(visible=False))
-        # Efekt kartı başlığı efektleri adıyla sayar (kapalı akordeonda da görünür).
-        self.assertIn("Cızırtı, eski radyo, telefon, telsiz, oda yankısı ve megafon.",
+        # Efekt kartı açıklaması tek kısa satır (1.4.4 tur 2).
+        self.assertIn("Üretilen sese uygulanır; 0 = kapalı.",
                       " ".join(str(c["props"].get("value")) for c in self.comps if c["type"] == "html"))
 
     def test_model_kutucugu_model_durumuna_gore(self):

@@ -20,7 +20,10 @@ RUNTIME_FILES = ("app.py", "desktop.py", "guncelleme.py", "hizlandirma.py", "hat
                  "voice_designer.py", "voice_library.py", "i18n.py", "engines/ema.py", "WINDOWS_BASLAT.bat",
                  "macos_ortak.sh", "windows/SesVer.iss")
 # Kodda geçen ama SesVer'in bağlanmadığı adresler: kullanıcıya gösterilen metin, yorum, SVG ad alanı.
-NOT_CONNECTIONS = {"127.0.0.1", "www.python.org", "developer.microsoft.com", "docs.nvidia.com", "www.w3.org"}
+NOT_CONNECTIONS = {"127.0.0.1", "www.python.org", "developer.microsoft.com", "docs.nvidia.com", "www.w3.org",
+                   # 1.4.4: sol üstteki marka bağlantısı; yalnız tıklanınca kullanıcının tarayıcısında açılır,
+                   # SesVer'in kendisi bağlanmaz.
+                   "hamaratlabs.com"}
 
 
 def _section(title):
