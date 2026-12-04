@@ -1,5 +1,11 @@
 # Değişiklikler
 
+## 1.4.4 (2026-12-04)
+
+- Ses Klonlama'dan kütüphaneye kaydetme: klonladığınız referans kaydı ad verip doğrudan Ses Kütüphanesi'ne (Seslerim) kaydedebilirsiniz; üretilen sesi indirip Ses Oluştur → Dosya yükle'ye yeniden yüklemeniz gerekmez. "Klonla ve Üret"in altındaki **Bu referansı Ses Kütüphanesi'ne kaydet** bölümünü açın. Kaydedilen, klonun ürettiği ses değil referans kayıt ve metnidir (klondan klon kaliteyi düşürür).
+- Dosya yükle ile aynı kurallar geçerli: izin kutucuğu, boş olmayan referans metni (2. adım), ses adı ve 8–20 sn. Referans 8 sn'den kısaysa bölüm nedenini ve ne yapacağınızı söyler; klonlamak için aynı kayıt yine kullanılabilir. 20 sn'den uzunsa kullanılacak 8–20 sn'lik aralığı seçip o aralığın metnini yazarsınız (Otomatik yazıya dök burada da çalışır).
+- Kaydedince sekmedeki metin, referans ve üretilen ses yerinde kalır; yeni ses Seslerim'de seçili olur, **Ses Kütüphanesi'ne git** ile geçebilirsiniz.
+
 ## 1.4.3 (2026-11-30)
 
 - Aynı anda tek ses çalar: bir ses çalarken başka bir oynatıcıda oynata basınca önceki ses duraklar. Ses Oluştur'daki 4 aday, Ses Kütüphanesi'ndeki örnekler, üretilen ve efektli ses, Ses Klonlama, Hızlı Mod ve kuyruk oynatıcıları için geçerli.
