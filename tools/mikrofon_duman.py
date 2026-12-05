@@ -1,11 +1,12 @@
-"""Mikrofon kaydı duman testi (CDP): açık bir SesVer sayfasında iki kaydediciyi gerçek tıklamayla dener
-ve sonucu JSON olarak basar:
+"""Mikrofon kaydı duman testi (CDP): açık bir SesVer sayfasında Ses Klonlama › Referans ses kartındaki
+kaydediciyi gerçek tıklamayla dener ve sonucu JSON olarak basar (1.4.5):
 
-- yukle: Ses Oluştur → Dosya yükle → Kaydet → N sn → Durdur; kayıt dosya yolundaki hazırlıktan geçmeli
-  (sayfada "… WAV …" hazırlık satırı).
-- klon: Ses Klonlama → Referans ses → mikrofon simgesi → Kaydet → N sn → Durdur; kayıt yerel sunucuya
-  yüklenmeli (referans alanında /gradio_api/file= bağlantısı) ve indirilen WAV, sunucunun klon
-  denetimiyle (generate_audio: 1–30 sn) aynı aralıkta olmalı.
+- referans: Ses Klonlama → Mikrofonla kaydet → (izin, cihaz listesi) → Kaydı başlat → N sn → Durdur. Kayıt
+  tarayıcıda WAV'a çevrilip yerel sunucuya yüklenmeli (gizli referans bileşeninde /gradio_api/file=
+  bağlantısı), sunucu hazırlığından geçmeli (hazır kartı ve rozetleri; Ses Oluştur › Dosya yükle'nin
+  yaptığı hazırlık artık burada) ve indirilen WAV, sunucunun klon denetimiyle (generate_audio: 1–30 sn)
+  aynı aralıkta olmalı. N >= 8 sn ise Kütüphaneye ekle düğmesi de açık olmalı (8–20 sn kütüphane kuralı).
+  Cihaz seçicideki adlar (izin sonrası enumerateDevices) rapora yazılır.
 
 Gerçek mikrofon gerekmez: tarayıcı/WebView2 sahte cihazla başlatılır. Windows CI (WebView2): bayraklar
 SesVer'in kodunda değil, yalnız CI adımında verilir. GitHub'ın Windows makineleri yönetici (UAC kapalı)
@@ -21,7 +22,7 @@ Yükseltilmemiş bir oturumda aynı bayraklar WEBVIEW2_ADDITIONAL_BROWSER_ARGUME
 
 Chrome/Edge ile (tarayıcı yolu):
 
-    chrome --headless=new --remote-debugging-port=9222 --use-fake-device-for-media-stream \
+    chrome --headless=new --remote-debugging-port=9222 --use-fake-device-for-media-stream \\
            --use-fake-ui-for-media-stream --user-data-dir=<boş klasör> http://127.0.0.1:7860/
     python tools/mikrofon_duman.py --cdp http://127.0.0.1:9222
 
@@ -30,8 +31,8 @@ Güvenlik: yalnız adresi http://127.0.0.1 ile başlayan SesVer sekmesine bağla
 indirilir; --cdp ve --uygulama yalnız 127.0.0.1/localhost olabilir.
 
 Çıkış kodları (her biri JSON "hata" satırıyla; çıktı her konsolda UTF-8, cp1252'de de çökmez):
-  0  seçilen alanların (--alan, varsayılan hepsi) hepsi geçti
-  1  sekmeye bağlanıldı, en az bir kayıt geçmedi (iletiyle)
+  0  kayıt geçti
+  1  sekmeye bağlanıldı, kayıt geçmedi (iletiyle)
   2  SesVer --bekle sn içinde açılmadı (--uygulama adresi yanıt vermedi; --uygulama yoksa: sekme yok)
   3  (--paket-denetimi) gerekli paket eksik
   4  SesVer açıldıktan sonra --cdp-bekle sn içinde hata ayıklama portu açılmadı ya da SesVer sekmesi
@@ -165,29 +166,25 @@ class Sekme:
         time.sleep(0.8)
 
 
-DURUM_JS = """(() => {
-  const s = document.querySelector('.sv-mic-status-yukle'); if (!s) return null;
-  const m = s.querySelector('.sv-mic-meter'); const vis = (e) => e && e.offsetParent;
-  return {sure: m.hidden ? null : s.querySelector('.sv-mic-time').textContent, durum: m.dataset.state || null,
-          ileti: s.querySelector('.sv-mic-msg').textContent,
-          hazirlik: ([...document.querySelectorAll('.sv-panel .sv-fine-md')].filter(vis)
-                     .map((e) => e.innerText.trim()).find((t) => t.includes('WAV')) || '').split('\\n')[0]};
-})()"""
-
-
-# Ses Klonlama referansı: süre göstergesi + kayıt sunucuya yüklendiyse indirme bağlantısı.
-KLON_JS = """(() => {
+# Ses Klonlama › Referans ses kartı (1.4.5): durum, süre iletisi, cihazlar, hazır kart ve yüklenen kayıt.
+REF_JS = """(() => {
+  const k = document.getElementById('sv-ref'); if (!k) return null;
   const vis = (e) => e && e.offsetParent;
-  const s = [...document.querySelectorAll('.sv-mic-status-klon')].find(vis); if (!s) return null;
-  const r = [...document.querySelectorAll('.sv-mic-ref')].find(vis);
-  const m = s.querySelector('.sv-mic-meter');
-  const a = r && [...r.querySelectorAll('a[href]')].find((x) => x.getAttribute('href').includes('/gradio_api/file='));
-  return {sure: m.hidden ? null : s.querySelector('.sv-mic-time').textContent, durum: m.dataset.state || null,
-          ileti: s.querySelector('.sv-mic-msg').textContent, dosya: a ? a.href : null};
+  const ileti = k.querySelector('.sv-ref-ileti');
+  const c = k.querySelector('.sv-ref-hazir');
+  const a = [...k.querySelectorAll('.sv-ref-tasiyici a[href]')].find((x) => x.getAttribute('href').includes('/gradio_api/file='));
+  const ekle = k.querySelector('.sv-ref-ekle');
+  return {durum: k.dataset.durum || null, sure: (k.querySelector('.sv-ref-sure-yazi') || {}).textContent || '',
+          ileti: ileti && !ileti.hidden ? ileti.textContent : '',
+          cihazlar: [...k.querySelectorAll('.sv-ref-menu li')].map((l) => l.textContent),
+          kart: c && vis(c) ? {kaynak: c.dataset.kaynak, sure: parseFloat(c.dataset.sure),
+                               rozetler: [...c.querySelectorAll('.sv-ref-rozet')].map((r) => r.textContent)} : null,
+          kutuphane_acik: !!(ekle && vis(ekle) && !ekle.disabled),
+          dosya: a ? a.href : null};
 })()"""
 
 KLON_MIN, KLON_MAX = 1.0, 30.0  # app.generate_audio / kuyruga_ekle_klon_ui ile aynı
-
+KUTUPHANE_MIN = 8.0  # audio_prep.MIN_SECONDS (Kütüphaneye ekle)
 # --paket-denetimi: duman testinin (desktop.py → app.py, pywebview + WebView2 köprüsü pythonnet,
 # yazıya dökme, model paketleri) gerçekten ihtiyaç duyduğu üst düzey modüller. Yalnız
 # importlib.util.find_spec: içe aktarılmaz, yan etki yok. pythonnet yalnız Windows kilidinde var.
@@ -301,8 +298,6 @@ def main():
     ap.add_argument("--bekle", type=float, default=300, help="SesVer'in açılması için en fazla bekleme (sn)")
     ap.add_argument("--cdp-bekle", type=float, default=90,
                     help="SesVer açıldıktan sonra hata ayıklama portu/sekme için en fazla bekleme (sn)")
-    ap.add_argument("--alan", choices=("hepsi", "yukle", "klon"), default="hepsi",
-                    help="yukle: Ses Oluştur → Dosya yükle; klon: Ses Klonlama → Referans ses")
     ap.add_argument("--paket-denetimi", action="store_true",
                     help="yalnız bu Python'da gerekli paketler var mı bak (3 = eksik var); sekmeye bağlanmaz")
     a = ap.parse_args()
@@ -320,12 +315,12 @@ def main():
         return kod
     ws = WebSocket(sekme["webSocketDebuggerUrl"])
     try:
-        return _calistir(Sekme(ws), sekme["url"], a.saniye, a.alan)
+        return _calistir(Sekme(ws), sekme["url"], a.saniye)
     finally:
         ws.close()
 
 
-def _calistir(s, url, saniye, alan="hepsi"):
+def _calistir(s, url, saniye):
     s.cdp("Runtime.enable")
     for _ in range(120):
         if s.js("[...document.querySelectorAll('#sv-tabs button[role=tab]')].filter(x => x.offsetParent).length"):
@@ -335,55 +330,33 @@ def _calistir(s, url, saniye, alan="hepsi"):
     s.cdp("Input.dispatchKeyEvent", type="keyUp", key="Escape")
     time.sleep(1.5)
     rapor = {"sekme": url, "ua": s.js("navigator.userAgent")}
-    gecti = True
-    if alan in ("hepsi", "yukle"):
-        rapor["yukle"] = _yukle(s, saniye)
-        gecti &= rapor["yukle"]["gecti"]
-    if alan in ("hepsi", "klon"):
-        rapor["klon"] = _klon(s, saniye)
-        gecti &= rapor["klon"]["gecti"]
+    rapor["referans"] = _referans(s, saniye)
     print(json.dumps(rapor, ensure_ascii=False, indent=1))
-    return 0 if gecti else 1
+    return 0 if rapor["referans"]["gecti"] else 1
 
 
-def _durdur(s, kapsam):
-    sel = f"{kapsam} .stop-button"
-    if s.js(f"[...document.querySelectorAll({json.dumps(sel)})].some(x => x.offsetParent)"):
-        s.tikla(sel)
-
-
-def _yukle(s, saniye):
-    s.tikla("#sv-tabs button[role=tab]", 1)       # Ses Oluştur
-    s.tikla("#sv-subtabs button[role=tab]", 1)    # Dosya yükle
-    s.tikla(".sv-mic:not(.sv-mic-ref) .record-button")
-    time.sleep(saniye)
-    sirasinda = s.js(DURUM_JS)
-    _durdur(s, ".sv-mic:not(.sv-mic-ref)")
-    sonuc = None
-    for _ in range(30):
-        time.sleep(1)
-        sonuc = s.js(DURUM_JS)
-        if sonuc and (sonuc["hazirlik"] or sonuc["ileti"]):
+def _referans(s, saniye):
+    s.tikla("#sv-tabs button[role=tab]", 2)            # Ses Klonlama
+    s.tikla('#sv-ref [data-eylem="mikrofon"]')          # Mikrofonla kaydet: izin + cihaz listesi
+    secim = None
+    for _ in range(20):
+        time.sleep(0.5)
+        secim = s.js(REF_JS)
+        if secim and (secim["cihazlar"] or secim["ileti"]):
             break
-    return {"kayit_sirasinda": sirasinda, "sonuc": sonuc,
-            "gecti": bool(sonuc and sonuc["hazirlik"] and not sonuc["ileti"])}
-
-
-def _klon(s, saniye):
-    s.tikla("#sv-tabs button[role=tab]", 2)                 # Ses Klonlama
-    s.tikla(".sv-mic-ref .source-selection button", 1)      # mikrofon kaynağı (dosya simgesinden sonra)
-    s.tikla(".sv-mic-ref .record-button")
+    s.tikla('#sv-ref [data-eylem="baslat"]')
     time.sleep(saniye)
-    sirasinda = s.js(KLON_JS)
-    _durdur(s, ".sv-mic-ref")
+    sirasinda = s.js(REF_JS)
+    if s.js("""!!document.querySelector('#sv-ref [data-eylem="durdur"]')?.offsetParent"""):
+        s.tikla('#sv-ref [data-eylem="durdur"]')
     sonuc = None
-    for _ in range(30):
+    for _ in range(40):
         time.sleep(1)
-        sonuc = s.js(KLON_JS)
-        if sonuc and (sonuc["dosya"] or sonuc["ileti"]):
+        sonuc = s.js(REF_JS)
+        if sonuc and ((sonuc["kart"] and sonuc["dosya"]) or sonuc["ileti"]):
             break
-    out = {"kayit_sirasinda": sirasinda, "sonuc": sonuc, "gecti": False}
-    if not (sonuc and sonuc["dosya"]) or sonuc["ileti"]:
+    out = {"mikrofon_secimi": secim, "kayit_sirasinda": sirasinda, "sonuc": sonuc, "gecti": False}
+    if not (sonuc and sonuc["kart"] and sonuc["dosya"]) or sonuc["ileti"]:
         return out
     try:
         sure, kanal, genislik = wav_bilgisi(_yerel_indir(sonuc["dosya"]))
@@ -391,7 +364,9 @@ def _klon(s, saniye):
         out["wav_hata"] = str(exc)
         return out
     out["wav"] = {"saniye": round(sure, 2), "kanal": kanal, "bit": genislik * 8}
-    out["gecti"] = KLON_MIN <= sure <= KLON_MAX
+    hazirlandi = len(sonuc["kart"]["rozetler"]) >= 2  # klon + kütüphane rozeti: sunucu hazırlığı (audio_prep) koştu
+    kutuphane = sonuc["kutuphane_acik"] or saniye < KUTUPHANE_MIN
+    out["gecti"] = KLON_MIN <= sure <= KLON_MAX and hazirlandi and kutuphane
     return out
 
 

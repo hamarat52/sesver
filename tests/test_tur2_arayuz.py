@@ -261,7 +261,7 @@ class GeciciIletiTests(_Ortak):
             self.assertTrue(all(f.outputs == [] for f in bagli), fn.__name__)  # Sonuç kartına yazmaz
         for f in self.fns(app.delete_voice_ui):
             self.assertNotIn("Markdown", [type(o).__name__ for o in f.outputs])
-        for f in self.fns(app.save_clone_ref_ui) + self.fns(app.save_designed_ui):
+        for f in self.fns(app.ref_lib_save_ui) + self.fns(app.save_designed_ui):
             self.assertNotIn("Markdown", [type(o).__name__ for o in f.outputs])
 
     def test_toast_title_hidden(self):
@@ -292,9 +292,9 @@ class OnayPencereleriTests(_Ortak):
         kaynak = (ROOT / "app.py").read_text(encoding="utf-8") + (ROOT / "kuyruk_arayuz.py").read_text(encoding="utf-8")
         self.assertNotIn("sv-confirm", kaynak)
         pencereler = self.sinifli("Column", "sv-modal")
-        # Sayfa başına: ses silme, Hızlı Mod'u kaldır, kuyruğu boşalt, içe aktarma önizlemesi ve hata raporu
-        # (hata raporu düğmesi olan 5 sekmenin her birinde) = 9.
-        self.assertEqual(len(pencereler), 9 * N)
+        # Sayfa başına: ses silme, Hızlı Mod'u kaldır, kuyruğu boşalt, içe aktarma önizlemesi, hata raporu
+        # (hata raporu düğmesi olan 5 sekmenin her birinde) ve Ses Klonlama › Kütüphaneye ekle (1.4.5) = 10.
+        self.assertEqual(len(pencereler), 10 * N)
         self.assertTrue(all(p.visible is False for p in pencereler))  # açılışta kapalı
         for metin in ("Escape", "'Tab'", "aria-modal", "role", "dialog"):
             self.assertIn(metin, app._MODAL_JS)

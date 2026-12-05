@@ -1,5 +1,11 @@
 # Değişiklikler
 
+## Yayınlanmamış
+
+- Ses Klonlama › Referans ses tek kart oldu: dosyayı seçin ya da sürükleyin, ya da **Mikrofonla kaydet** ile mikrofonunuzu seçip kaydedin. Kayıt sürerken süre ve ne kadar uygun olduğu yazar; bitince kaydı dinler, metnini yazar ya da **Otomatik yazıya dök**'e basarsınız. Adım sayısı 3'ten 2'ye indi.
+- **Kütüphaneye ekle** artık açılır pencere: ad, kategori, kısa açıklama ve izin kutucuğu burada. Kayıt 20 sn'den uzunsa kullanılacak 8–20 sn'lik bölümü pencerede seçip o bölümün metnini yazarsınız. Kayıt 8 sn'den kısaysa kart nedenini söyler; klonlamak için yine kullanılabilir. Eklendikten sonra **Bu sesle seslendir** sizi Ses Kütüphanesi'ne yeni ses seçili olarak götürür.
+- Ses Oluştur → Dosya yükle kalktı; kendi kaydınızı Ses Klonlama'dan kütüphaneye eklersiniz. Ses Oluştur yalnız seçimlerle ses tarif eder. Daha önce eklediğiniz sesler Seslerim'de aynen durur.
+
 ## 1.4.4 (2026-12-04)
 
 - Ses Klonlama'dan kütüphaneye kaydetme: klonladığınız referans kaydı ad verip doğrudan Ses Kütüphanesi'ne (Seslerim) kaydedebilirsiniz; üretilen sesi indirip Ses Oluştur → Dosya yükle'ye yeniden yüklemeniz gerekmez. "Klonla ve Üret"in altındaki **Bu referansı Ses Kütüphanesi'ne kaydet** bölümünü kullanın. Kaydedilen, klonun ürettiği ses değil referans kayıt ve metnidir (klondan klon kaliteyi düşürür).

@@ -1,9 +1,9 @@
-"""1.4.2: mikrofonla kayıt (Ses Oluştur → Dosya yükle ve Ses Klonlama → Referans ses).
+"""Mikrofonla kayıt (1.4.2; 1.4.5'ten beri yalnız Ses Klonlama › Referans ses kartında).
 
-Kayıt dosya yolundaki işlemlerin aynısından geçer (Ses Oluştur: dönüştürme, kırpma, 8–20 sn kuralı,
-izin kutucuğu; Ses Klonlama: 1–30 sn denetimi, otomatik yazıya dökme); izin reddi / cihaz yok
-iletileri sayfanın dilinde; Mac paketi mikrofon iznini isteyebilir (Info.plist + entitlement).
-Model yüklenmez; ağ çağrılmaz.
+Kayıt pencerede/tarayıcıda alınır (_REF_JS: izin, cihaz seçici, Web Audio ile 16-bit mono WAV) ve gizli
+referans bileşenine dosya olarak yüklenir; sonrası seçilen dosyayla aynıdır: aynı hazırlık (audio_prep),
+aynı 1–30 sn klon denetimi, aynı yazıya dökme. İzin reddi / cihaz yok iletileri sayfanın dilinde; Mac
+paketi mikrofon iznini isteyebilir (Info.plist + entitlement). Model yüklenmez; ağ çağrılmaz.
 """
 import json
 import plistlib
@@ -22,15 +22,11 @@ import soundfile as sf
 import app
 import audio_prep
 import i18n
-import voice_library as vl
 
 ROOT = Path(__file__).resolve().parent.parent
 SR = 44100
 MIC_KEYS = [
-    "ya da", "Mikrofonla kaydedin", "Mikrofon kaydı",
-    "Kaydet'e basın, 8–20 saniye konuşun ve Durdur'a basın. Dinleyin; beğenmezseniz silip yeniden kaydedin. "
-    "Kayıt yalnız bu bilgisayarda kalır.",
-    "Mikrofon izni bekleniyor. Açılan pencerede izin verin.",
+    "Mikrofon kaydı", "Mikrofon izni bekleniyor. Açılan pencerede izin verin.",
     "Mikrofon izni verilmedi. Sistem Ayarları > Gizlilik ve Güvenlik > Mikrofon'da SesVer'i açın, SesVer'i "
     "yeniden başlatıp tekrar deneyin ya da dosya yükleyin.",
     "Mikrofon izni verilmedi. Ayarlar > Gizlilik ve güvenlik > Mikrofon'da masaüstü uygulamalarına izin verin, "
@@ -41,21 +37,23 @@ MIC_KEYS = [
     "Mikrofon açılamadı; başka bir uygulama kullanıyor olabilir. Onu kapatıp tekrar deneyin ya da dosya yükleyin.",
     "Bu pencerede mikrofon kaydı kullanılamıyor. Dosya yükleyerek devam edin.",
     "Mikrofon açılamadı. Tekrar deneyin ya da dosya yükleyin.",
-    "{sn} sn · en az 8 sn konuşun", "{sn} sn · süre uygun",
-    "{sn} sn · 20 sn'yi geçti, kullanılacak aralığı sonra seçersiniz",
+    "{sn} sn · süre uygun", "{sn} sn · en az 1 sn gerekir", "{sn} sn · kabul edilir; 3–15 sn önerilir",
+    "{sn} sn · kabul edilir; 3–15 sn daha iyi sonuç verir", "{sn} sn · 30 sn'yi geçti; silip daha kısa kaydedin",
+    "Varsayılan mikrofon", "Mikrofon {n}", "Kaydı başlat", "Kaydediliyor", "Mikrofonla kaydet",
 ]
-# Ses Klonlama → Referans ses (mikrofon, 1–30 sn; 3–15 önerilir).
-CLONE_KEYS = [
-    "Örnek sesi yükleyin ya da kaydedin",
+# 1.4.4'teki Gradio kaydedicisine ve Dosya yükle'deki 8–20 sn göstergesine özel metinler: kalktı.
+KALKAN_MIC_KEYS = [
+    "Mikrofonla kaydedin", "{sn} sn · en az 8 sn konuşun",
+    "{sn} sn · 20 sn'yi geçti, kullanılacak aralığı sonra seçersiniz",
+    "Kaydet'e basın, 8–20 saniye konuşun ve Durdur'a basın. Dinleyin; beğenmezseniz silip yeniden kaydedin. "
+    "Kayıt yalnız bu bilgisayarda kalır.",
     "Mikrofonla kaydetmek için kutunun altındaki mikrofon simgesine, sonra Kaydet'e basın. 3–15 saniye konuşup "
     "Durdur'a basın; dinleyin, beğenmezseniz silip yeniden kaydedin. Kayıt yalnız bu bilgisayarda kalır.",
-    "{sn} sn · en az 1 sn gerekir", "{sn} sn · kabul edilir; 3–15 sn önerilir",
-    "{sn} sn · kabul edilir; 3–15 sn daha iyi sonuç verir", "{sn} sn · 30 sn'yi geçti; silip daha kısa kaydedin",
 ]
 
 
 def recorder_wav(path, speech_s, lead_s=0.6, tail_s=0.8):
-    """Gradio kaydedicisinin yüklediği biçim: audio.wav, 44.1 kHz, stereo, 16-bit PCM; başta/sonda sessizlik."""
+    """Tarayıcı kaydedicisinin yükleyebileceği biçim: 44.1 kHz, stereo, 16-bit PCM; başta/sonda sessizlik."""
     t = np.arange(int(speech_s * SR)) / SR
     speech = (0.3 * np.sin(2 * np.pi * 180 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 3 * t))).astype(np.float32)
     mono = np.concatenate([np.zeros(int(lead_s * SR), np.float32), speech, np.zeros(int(tail_s * SR), np.float32)])
@@ -68,145 +66,68 @@ def _demo():
         return app.build_app()
 
 
-class MicPipelineTests(unittest.TestCase):
-    """Mikrofon kaydı = dosya yükleme: aynı işlev, aynı çıktı, aynı kurallar."""
+class RecorderUiTests(unittest.TestCase):
+    """Kaydedici (Referans ses kartı): her dil sayfasında, iletiler sayfanın dilinde, kurallar sunucuyla aynı."""
 
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.patches = [patch.object(app, "OUTPUT_DIR", self.tmp / "out"),
-                        patch.object(vl, "VOICES_DIR", self.tmp / "voices")]
-        for p in self.patches:
-            p.start()
-
-    def tearDown(self):
-        for p in self.patches:
-            p.stop()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def test_mic_goes_through_the_same_preparation_as_a_file(self):
-        mic = recorder_wav(self.tmp / "audio.wav", 12)
-        dosya = self.tmp / "yuklenen.wav"
-        shutil.copy(mic, dosya)
-        with patch.object(app, "upload_analyze_ui", wraps=app.upload_analyze_ui) as ortak:
-            m = app.mic_analyze_ui(mic)
-            f = app.file_analyze_ui(str(dosya))
-        self.assertEqual([c.args[0] for c in ortak.call_args_list], [mic, str(dosya)])  # tek ortak işlev
-        self.assertEqual(len(m), 9)
-        self.assertIsNone(m[-1])  # kayıt bitti → dosya kutusu boşalır
-        self.assertIsNone(f[-1])  # dosya yüklendi → mikrofon kutusu boşalır
-        self.assertEqual(m[3], f[3])  # aynı bilgi metni (süre, uyarılar, temizlik notu)
-        a, sr_a = sf.read(m[1])
-        b, sr_b = sf.read(f[1])
-        self.assertEqual(sr_a, sr_b)
-        np.testing.assert_array_equal(a, b)
-        info = sf.info(m[1])
-        self.assertEqual((info.channels, info.subtype), (1, "PCM_16"))  # mono 16-bit
-        self.assertLess(info.duration, 12.6)  # baştaki/sondaki sessizlik kırpıldı (12 sn konuşma + 1,4 sn sessizlik)
-        self.assertGreater(info.duration, 11.9)
-        self.assertIn("mono, 16-bit", m[3])
-
-    def test_duration_rule_short_and_long(self):
-        kisa = app.mic_analyze_ui(recorder_wav(self.tmp / "audio.wav", 5))
-        self.assertIn("en az 8 sn", kisa[3])
-        self.assertFalse(kisa[4]["visible"])
-        with self.assertRaisesRegex(app.gr.Error, "8–20 sn"):
-            app.save_uploaded_ui(kisa[1], "Metin.", "Kısa", "", "", True)
-        uzun = app.mic_analyze_ui(recorder_wav(self.tmp / "audio2.wav", 26))
-        self.assertIn("en fazla 20 sn", uzun[3])
-        self.assertTrue(uzun[4]["visible"])  # aralık kaydırıcıları açılır
-        self.assertAlmostEqual(sf.info(uzun[1]).duration, audio_prep.MAX_SECONDS, places=2)
-        kesit, _onizleme, _md = app.upload_cut_ui(uzun[0], 3, 15)
-        self.assertAlmostEqual(sf.info(kesit).duration, 12, places=2)
-
-    def test_empty_or_too_short_recording(self):
-        bos = app.mic_analyze_ui(None)  # kayıt boş durdu / kutu temizlendi
-        self.assertEqual(bos[:3], (None, None, None))
-        # Yarım saniyelik ses + sessizlik: kırpılınca 1 sn'nin altında kalır (dosyadaki kuralın aynısı).
-        kisa = recorder_wav(self.tmp / "audio.wav", 0.5, lead_s=1.5, tail_s=1.5)
-        with self.assertRaisesRegex(app.gr.Error, "konuşma bulunamadı"):
-            app.mic_analyze_ui(kisa)
-
-    def test_consent_checkbox_is_still_required(self):
-        m = app.mic_analyze_ui(recorder_wav(self.tmp / "audio.wav", 10))
-        with self.assertRaisesRegex(app.gr.Error, "izin"):
-            app.save_uploaded_ui(m[1], "Merhaba bu benim sesim.", "Mikrofon Sesim", "", "", False)
-        _v, vid, _t, _msg = app.save_uploaded_ui(m[1], "Merhaba bu benim sesim.", "Mikrofon Sesim", "", "", True)
-        ses = vl.get_voice(vid)
-        self.assertEqual(ses["kaynak"], "yüklendi")  # gerçek kişi sesi: hazir/ altına yazılamaz
-        self.assertFalse(ses["hazir"])
-
-
-class MicUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.demo = _demo()
         cls.comps = cls.demo.config["components"]
-        cls.by_id = {c["id"]: c for c in cls.comps}
 
-    def _mics(self):
-        return [c for c in self.comps if c["type"] == "audio" and "sv-mic" in (c["props"].get("elem_classes") or [])
-                and "sv-mic-ref" not in c["props"]["elem_classes"]]
+    def _kayitcilar(self):
+        return [str(c["props"].get("value")) for c in self.comps if c["type"] == "html"
+                and "sv-ref-kayitci" in str(c["props"].get("value"))]
 
-    def _refs(self):
-        return [c for c in self.comps if c["type"] == "audio" and "sv-mic-ref" in (c["props"].get("elem_classes") or [])]
-
-    def test_recorder_on_every_language_page(self):
-        mics = self._mics()
-        self.assertEqual(len(mics), len(i18n.LANGUAGES))
-        for c in mics:
-            p = c["props"]
-            self.assertEqual(p["sources"], ["microphone"])
-            self.assertFalse(p["editable"])
-            self.assertNotIn("share", p.get("buttons") or [])  # kayıt hiçbir yere yüklenmez
-            self.assertIsNone(p.get("format"))  # sunucuda ikinci dönüştürme (ffmpeg) yok
-        self.assertIn("Mikrofon kaydı", {c["props"]["label"] for c in mics})
-        self.assertIn("Microphone recording", {c["props"]["label"] for c in mics})
-
-    def test_events_share_the_file_pipeline(self):
-        mic_ids = {c["id"] for c in self._mics()}
-        files = {c["id"] for c in self.comps if c["type"] == "file" and "sv-file" in (c["props"].get("elem_classes") or [])
-                 and c["props"].get("file_types") == [".wav", ".mp3", ".m4a"]}
-        stop = [f for f in self.demo.fns.values() if any(t[0] in mic_ids and t[1] == "stop_recording" for t in f.targets)]
-        self.assertEqual(len(stop), len(i18n.LANGUAGES))
-        for f in stop:
-            self.assertIs(f.fn, app.mic_analyze_ui)
-            self.assertTrue({o._id for o in f.outputs} & files)  # kayıt bitince dosya kutusu boşalır
-        clear = [f for f in self.demo.fns.values() if any(t[0] in mic_ids and t[1] == "clear" for t in f.targets)]
-        self.assertEqual(len(clear), len(i18n.LANGUAGES))
-        up = [f for f in self.demo.fns.values() if any(t[0] in files and t[1] == "upload" for t in f.targets)]
-        self.assertEqual(len(up), len(i18n.LANGUAGES))
-        for f in up:
-            self.assertIs(f.fn, app.file_analyze_ui)
-            self.assertTrue({o._id for o in f.outputs} & mic_ids)
-
-    def test_status_messages_are_in_the_page_language(self):
-        htmls = [str(c["props"].get("value")) for c in self.comps if c["type"] == "html"]
-        durum = [h for h in htmls if "sv-mic-status-yukle" in h]
-        self.assertEqual(len(durum), len(i18n.LANGUAGES))
-        tr = next(h for h in durum if "Mikrofon izni verilmedi" in h)
-        en = next(h for h in durum if "Microphone permission was not given" in h)
+    def test_recorder_on_every_language_page_in_its_language(self):
+        kayitci = self._kayitcilar()
+        self.assertEqual(len(kayitci), len(i18n.LANGUAGES))
+        tr = next(h for h in kayitci if "Mikrofon izni verilmedi" in h)
+        en = next(h for h in kayitci if "Microphone permission was not given" in h)
         for h in (tr, en):
             for anahtar in ("wait", "denied-mac", "denied-win", "denied-browser", "nodevice", "busy", "unsupported",
-                            "error", "short", "ok", "long", "steps", "scale"):
+                            "error", "ok", "cshort", "cbrief", "clong", "cover", "varsayilan", "numarali", "tur",
+                            "yuklenemedi", "dinle", "duraklat", "steps", "en-fazla", "cetvel"):
                 self.assertRegex(h, rf'data-{anahtar}="[^"]+"')
             self.assertIn("{sn}", h)
+            self.assertIn('accept=".wav,.mp3,.m4a', h)  # yalnız Dosya yükle'nin kabul ettiği biçimler
         self.assertIn("Sistem Ayarları &gt; Gizlilik ve Güvenlik &gt; Mikrofon", tr)
         self.assertIn("System Settings &gt; Privacy &amp; Security &gt; Microphone", en)
+        self.assertIn("Kayıt ve dosya yalnız bu bilgisayarda kalır.", tr)
 
-    def test_js_maps_errors_to_messages(self):
-        js = app._JS
-        self.assertIn(app._MIC_JS.strip()[:60], js)
-        for ad, anahtar in (("NotAllowedError", "deniedKey()"), ("NotFoundError", "'nodevice'"),
+    def test_duration_rule_matches_server_limits(self):
+        kural = app._REF_KURAL
+        self.assertEqual(kural[0][0], app.REF_KLON_EN_AZ)  # generate_audio: 1 <= süre
+        self.assertAlmostEqual(kural[-2][0], app.REF_KLON_EN_FAZLA, delta=0.1)  # süre <= 30
+        self.assertEqual([k[1] for k in kural], ["cshort", "cbrief", "ok", "clong", "cover"])
+        self.assertEqual((app.REF_KLON_EN_AZ, app.REF_KLON_EN_FAZLA), (1.0, 30.0))
+        html = app._ref_kaydedici_html()
+        self.assertIn('class="sv-ref-bant" style="left:8.33%;width:33.33%"', html)  # turuncu bant 3–15 sn / 36
+        for im in (0, 3, 8, 15, 20, 30):
+            self.assertIn(f">{im}</span>", html)
+        self.assertLessEqual(app.REF_KAYIT_EN_FAZLA, 60)  # unutulan kayıt büyümez
+
+    def test_js_runs_on_every_page_and_distinguishes_window_and_browser(self):
+        for lang in ("tr", "en", "ar"):
+            self.assertIn(app._REF_JS.strip()[:60], app._page_js(lang))
+        self.assertNotIn("_MIC_JS", dir(app))  # Gradio kaydedicisi yardımcısı kalktı
+        for ad, anahtar in (("NotAllowedError", "izinYok()"), ("NotFoundError", "'nodevice'"),
                             ("NotReadableError", "'busy'")):
-            satir = next(s for s in app._MIC_JS.splitlines() if ad in s)
+            satir = next(s for s in app._REF_JS.splitlines() if ad in s)
             self.assertIn(anahtar, satir)
-        self.assertIn("window.pywebview", app._MIC_JS)  # pencere / tarayıcı ayrımı
+        self.assertIn("window.pywebview", app._REF_JS)
+        self.assertIn("enumerateDevices", app._REF_JS)
+        self.assertIn("deviceId: { exact: id }", app._REF_JS)  # seçilen cihazla kayıt
+        # Ses yalnız yerel sunucuya, Gradio'nun kendi yükleme girdisiyle gider; başka ağ çağrısı yok.
+        for yasak in ("fetch(", "XMLHttpRequest", "sendBeacon", "WebSocket(", "http://", "https://"):
+            self.assertNotIn(yasak, app._REF_JS)
 
-    def test_new_texts_translated_without_em_dash(self):
+    def test_texts_translated_without_em_dash_and_old_ones_removed(self):
         kaynak = json.loads((ROOT / "locales" / "_kaynak.json").read_text(encoding="utf-8"))
         for k in MIC_KEYS:
             self.assertIn(k, kaynak)
             self.assertNotIn("\u2014", k)
+        for k in KALKAN_MIC_KEYS:
+            self.assertNotIn(k, kaynak)
         for lang in i18n.LANGUAGES:
             if lang == i18n.DEFAULT:
                 continue
@@ -216,119 +137,93 @@ class MicUiTests(unittest.TestCase):
                     self.assertTrue(d.get(k, "").strip())
                     self.assertNotIn("\u2014", d[k])
                     self.assertEqual(re.findall(r"\{[^{}]*\}", k), re.findall(r"\{[^{}]*\}", d[k]))
-        for h in (app._mic_intro_html(), app._mic_status_html()):
-            self.assertNotIn("\u2014", h)
+        for lang in ("tr", "en", "ar"):
+            with i18n.use(lang):
+                self.assertNotIn("\u2014", app._ref_kaydedici_html())
 
 
 @unittest.skipUnless(shutil.which("node"), "node yok")
-class MicJsBehaviourTests(unittest.TestCase):
-    """_MIC_JS gerçek JavaScript olarak çalışır (node, en küçük DOM taklidi): izin reddi iletisi,
-    cihaz yok, bekleme ipucu ve süre göstergesi."""
+class RecorderJsBehaviourTests(unittest.TestCase):
+    """_REF_JS gerçek JavaScript olarak çalışır (node, en küçük DOM taklidi); saf yardımcıları
+    (window.__svRefAraclar) denenir: hata → ileti, süre kuralı, WAV kodlama, bölüm sınırları."""
 
     HARNESS = r"""
-const MIC_JS = %s;
-const scenario = %s;
-const listeners = {};
-const msg = {textContent: ''};
-const bar = {style: {}};
-const time = {textContent: ''};
-const meter = {hidden: true, dataset: {}, classList: {toggle() {}},
-               querySelector: (s) => (s === '.sv-mic-bar i' ? bar : time)};
-const box = {dataset: Object.assign({wait: 'WAIT', deniedMac: 'MAC', deniedWin: 'WIN', deniedBrowser: 'BROWSER',
-                       nodevice: 'NODEV', busy: 'BUSY', unsupported: 'UNSUP', error: 'ERR',
-                       short: '{sn} kisa', ok: '{sn} uygun', long: '{sn} uzun'}, scenario.data || {}),
-             classList: {toggle() {}}, querySelector: (s) => (s === '.sv-mic-msg' ? msg : meter)};
-// Sayfada önce başka bir alanın kutusu var (belge sırasında kaydediciden önce): ona yazılmamalı.
-const other = {dataset: {}, classList: {toggle() { throw new Error('yanlış kutu'); }},
-               querySelector() { throw new Error('yanlış kutu'); }};
-const mic = {querySelector: () => null, compareDocumentPosition: (n) => (n === box ? 4 : 2)};
-let clock = 0;
-globalThis.performance = {now: () => clock};
-globalThis.window = scenario.pywebview ? {pywebview: {}} : {};
-const track = {stop() {}};
-let resolveGum;
-const md = scenario.noMedia ? undefined : {getUserMedia: () => new Promise((res, rej) => {
-  if (scenario.error) rej(Object.assign(new Error('x'), {name: scenario.error}));
-  else resolveGum = () => res({getTracks: () => [track]});
-})};
-Object.defineProperty(globalThis, 'navigator', {value: {mediaDevices: md, platform: scenario.platform,
-  userAgent: scenario.platform}, configurable: true});
-globalThis.document = {querySelectorAll: (s) => (s === '.sv-mic-status' ? [other, box] : []),
-  addEventListener: (t, f) => { listeners[t] = f; }, documentElement: {lang: 'tr'}};
-const inMic = (sel) => ({closest: (q) => (q === '.sv-mic' ? mic : (q === sel ? {} : null))});
-(0, eval)(MIC_JS);
-(async () => {
-  const out = {};
-  listeners.click({target: inMic('.record-button')});
-  if (scenario.noMedia) { out.msg = msg.textContent; console.log(JSON.stringify(out)); process.exit(0); }
-  const p = navigator.mediaDevices.getUserMedia({audio: true}).catch((e) => { out.thrown = e.name; });
-  if (!scenario.error) {
-    await new Promise((r) => setTimeout(r, 1700));
-    out.waiting = msg.textContent;
-    clock = 9300; resolveGum(); await p;
-    await new Promise((r) => setTimeout(r, 150));
-    out.live = time.textContent; out.meterHidden = meter.hidden; out.width = bar.style.width;
-    clock = 9300 + (scenario.recordMs || 14100); track.stop();
-    out.final = time.textContent; out.state = meter.dataset.state; out.tone = meter.dataset.tone;
-    out.finalWidth = bar.style.width;
-  } else { await p; }
-  out.msg = msg.textContent;
-  console.log(JSON.stringify(out));
-  process.exit(0);
-})();
+const REF_JS = %s;
+const senaryo = %s;
+globalThis.window = senaryo.pywebview ? {pywebview: {}} : {};
+Object.defineProperty(globalThis, 'navigator', {value: {platform: senaryo.platform || 'MacIntel',
+  userAgent: senaryo.platform || 'MacIntel'}, configurable: true});
+globalThis.localStorage = {getItem: () => null, setItem() {}};
+globalThis.document = {getElementById: () => null, querySelector: () => null, querySelectorAll: () => [],
+  addEventListener() {}};
+(0, eval)(REF_JS);
+const A = window.__svRefAraclar;
+const out = {};
+out.neden = ['NotAllowedError', 'SecurityError', 'NotFoundError', 'OverconstrainedError', 'NotReadableError',
+             'AbortError', 'TypeError'].map((n) => A.neden({name: n}));
+const kural = senaryo.kural;
+out.kural = [0.5, 2, 9, 15.04, 22, 31].map((s) => A.kuralSec(kural, s)[1]);
+const sr = 48000, n = sr * (senaryo.saniye || 1);
+const parca = new Float32Array(n);
+for (let i = 0; i < n; i++) parca[i] = 0.5 * Math.sin(2 * Math.PI * 220 * i / sr);
+parca[0] = 2; parca[1] = -2;  // taşma kırpılır
+const buf = Buffer.from(A.wavBayt([parca.subarray(0, n / 2), parca.subarray(n / 2)], sr));
+out.wav = buf.toString('base64');
+const s = {lo: 0.5, hi: 25.5, enAz: 8, enCok: 20};
+out.aralik = [
+  A.aralikSinirla('son', 30, {a: 0.5, b: 20.5}, s),      // en çok 20 sn, sona kadar
+  A.aralikSinirla('son', 3, {a: 0.5, b: 20.5}, s),       // en az 8 sn
+  A.aralikSinirla('bas', -4, {a: 2, b: 14}, s),          // baştaki sessizliğin içine girmez
+  A.aralikSinirla('bas', 10, {a: 2, b: 14}, s),          // en az 8 sn
+  A.aralikSinirla('pencere', 50, {a: 2, b: 14}, s, {a: 2, b: 14}),   // pencere sona dayanır, uzunluk aynı
+];
+out.sure = [A.sn(9.26), A.dk(65.4)];
+process.stdout.write(JSON.stringify(out) + '\n', () => process.exit(0));  // büyük çıktı boru üstünde kesilmesin
 """
 
-    def run_js(self, **scenario):
-        code = self.HARNESS % (json.dumps(app._MIC_JS), json.dumps(scenario))
-        r = subprocess.run(["node", "-"], input=code, capture_output=True, text=True, timeout=30)
+    def run_js(self, **senaryo):
+        senaryo.setdefault("kural", app._REF_KURAL)
+        code = self.HARNESS % (json.dumps(app._REF_JS), json.dumps(senaryo))
+        r = subprocess.run(["node", "-"], input=code, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
-    def test_denied_in_mac_window(self):
-        out = self.run_js(error="NotAllowedError", pywebview=True, platform="MacIntel")
-        self.assertEqual(out, {"thrown": "NotAllowedError", "msg": "MAC"})  # hata Gradio'ya da iletilir
+    def test_errors_map_to_messages_by_window(self):
+        mac = self.run_js(pywebview=True, platform="MacIntel")["neden"]
+        self.assertEqual(mac, ["deniedMac", "deniedMac", "nodevice", "nodevice", "busy", "busy", "error"])
+        self.assertEqual(self.run_js(pywebview=True, platform="Win32")["neden"][0], "deniedWin")
+        self.assertEqual(self.run_js(pywebview=False, platform="MacIntel")["neden"][0], "deniedBrowser")
 
-    def test_denied_in_windows_window_and_browser(self):
-        self.assertEqual(self.run_js(error="NotAllowedError", pywebview=True, platform="Win32")["msg"], "WIN")
-        self.assertEqual(self.run_js(error="NotAllowedError", pywebview=False, platform="MacIntel")["msg"], "BROWSER")
+    def test_live_duration_rule(self):
+        self.assertEqual(self.run_js()["kural"], ["cshort", "cbrief", "ok", "ok", "clong", "cover"])
 
-    def test_no_device_busy_and_unsupported(self):
-        self.assertEqual(self.run_js(error="NotFoundError", platform="Win32")["msg"], "NODEV")
-        self.assertEqual(self.run_js(error="NotReadableError", platform="Win32")["msg"], "BUSY")
-        self.assertEqual(self.run_js(noMedia=True, platform="MacIntel")["msg"], "UNSUP")
+    def test_section_bounds(self):
+        aralik = self.run_js()["aralik"]
+        self.assertEqual(aralik, [{"a": 0.5, "b": 20.5}, {"a": 0.5, "b": 8.5}, {"a": 0.5, "b": 14},
+                                  {"a": 6, "b": 14}, {"a": 13.5, "b": 25.5}])
+        self.assertEqual(self.run_js()["sure"], ["9.3", "1:05"])
 
-    def test_wait_hint_then_live_duration(self):
-        out = self.run_js(platform="MacIntel", pywebview=True)
-        self.assertEqual(out["waiting"], "WAIT")  # izin penceresi beklenirken
-        self.assertEqual(out["msg"], "")  # izin gelince ileti kalkar
-        self.assertFalse(out["meterHidden"])
-        self.assertEqual(out["final"], "14.1 uygun")  # 9.3 sn'de başladı, 23.4 sn'de durdu
-        self.assertEqual(out["state"], "ok")
-
-    def test_clone_reference_uses_its_own_duration_rule(self):
-        # Ses Klonlama referansı: kurallar kutunun data-steps / data-scale özniteliklerinden (1–30 sn, 3–15 önerilir).
-        html = app._mic_status_html("klon")
-        steps = json.loads(re.search(r'data-steps="([^"]+)"', html).group(1).replace("&quot;", '"'))
-        data = {"steps": json.dumps(steps), "scale": re.search(r'data-scale="([^"]+)"', html).group(1),
-                "cshort": "{sn} 1alti", "cbrief": "{sn} kisa", "ok": "{sn} uygun", "clong": "{sn} uzun",
-                "cover": "{sn} fazla"}
-        beklenen = {500: ("0.5 1alti", "short"), 2000: ("2.0 kisa", "short"), 9000: ("9.0 uygun", "ok"),
-                    22000: ("22.0 uzun", "long"), 31000: ("31.0 fazla", "over")}
-        for ms, (metin, ton) in beklenen.items():
-            with self.subTest(ms=ms):
-                out = self.run_js(platform="Win32", pywebview=True, data=data, recordMs=ms)
-                self.assertEqual((out["final"], out["tone"]), (metin, ton))
-        self.assertEqual(self.run_js(platform="Win32", data=data, recordMs=40000)["finalWidth"], "100.0%")
+    def test_browser_wav_is_read_by_the_server_like_a_file(self):
+        import base64
+        veri = base64.b64decode(self.run_js(saniye=10)["wav"])
+        with tempfile.TemporaryDirectory() as d:
+            yol = Path(d) / f"{app.REF_MIK_DOSYA}.wav"
+            yol.write_bytes(veri)
+            info = sf.info(str(yol))
+            self.assertEqual((info.samplerate, info.channels, info.subtype), (48000, 1, "PCM_16"))
+            self.assertAlmostEqual(info.duration, 10, places=3)
+            ses, _ = sf.read(str(yol), dtype="int16")
+            self.assertEqual((int(ses[0]), int(ses[1])), (32767, -32768))  # taşma kırpıldı
+            with patch.object(app, "OUTPUT_DIR", Path(d) / "out"):
+                durum, kart, *_ = app.ref_check_ui(str(yol))
+            self.assertIn("Mikrofon kaydı", kart)
+            self.assertIn("Kütüphaneye uygun", kart)
+            self.assertAlmostEqual(durum["dur"], 10, delta=0.1)
 
 
 class CloneReferenceMicTests(unittest.TestCase):
-    """Ses Klonlama → Referans ses: aynı bileşende dosya ya da mikrofon; kayıt dosyayla aynı denetimden
-    (1–30 sn) ve aynı yazıya dökmeden geçer. Model yüklenmez (get_model / Whisper taklit)."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.demo = _demo()
-        cls.comps = cls.demo.config["components"]
+    """Kayıt da dosya da aynı referans değeridir: klonlama ve kuyruk 1–30 sn denetimi, Otomatik yazıya dök.
+    Model yüklenmez (get_model / Whisper taklit)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -336,61 +231,17 @@ class CloneReferenceMicTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _refs(self):
-        return [c for c in self.comps if c["type"] == "audio" and "sv-mic-ref" in (c["props"].get("elem_classes") or [])]
-
-    def test_reference_offers_upload_and_microphone_on_every_page(self):
-        refs = self._refs()
-        self.assertEqual(len(refs), len(i18n.LANGUAGES))
-        for c in refs:
-            p = c["props"]
-            self.assertEqual(p["sources"], ["upload", "microphone"])  # dosya varsayılan, mikrofon ikinci
-            self.assertEqual(p["type"], "filepath")
-            self.assertNotIn("share", p.get("buttons") or [])
-            self.assertIsNone(p.get("format"))  # kayıt tarayıcıda WAV olur; sunucuda ikinci dönüştürme yok
-        self.assertIn("Referans ses (gerekli)", {c["props"]["label"] for c in refs})
-        htmls = [str(c["props"].get("value")) for c in self.comps if c["type"] == "html"]
-        durum = [h for h in htmls if "sv-mic-status-klon" in h]
-        self.assertEqual(len(durum), len(i18n.LANGUAGES))
-        tr = next(h for h in durum if "Mikrofon izni verilmedi" in h)
-        for anahtar in ("wait", "denied-mac", "denied-win", "denied-browser", "nodevice", "busy", "unsupported",
-                        "error", "cshort", "cbrief", "ok", "clong", "cover", "steps", "scale"):
-            self.assertRegex(tr, rf'data-{anahtar}="[^"]+"')
-        self.assertIn("en az 1 sn", tr)
-        self.assertIn("30 sn", tr)
-        notlar = [h for h in htmls if "sv-mic-note" in h]
-        self.assertEqual(len(notlar), len(i18n.LANGUAGES))
-        self.assertTrue(any("Kayıt yalnız bu bilgisayarda kalır." in h for h in notlar))
-
-    def test_clone_rule_matches_server_limits(self):
-        steps = app._MIC_RULES["klon"]["steps"]
-        self.assertEqual(steps[0][0], 1)  # generate_audio: 1 <= süre
-        self.assertAlmostEqual(steps[-2][0], 30, delta=0.1)  # süre <= 30
-        self.assertEqual(app._MIC_RULES["klon"]["band"], (3, 15))  # önerilen
-        self.assertEqual(app._MIC_RULES["yukle"]["band"], (audio_prep.MIN_SECONDS, audio_prep.MAX_SECONDS))
-
-    def test_transcribe_button_reads_the_same_reference(self):
-        ref_ids = {c["id"] for c in self._refs()}
-        tr = [f for f in self.demo.fns.values() if f.fn is app.auto_transcribe]
-        self.assertEqual(len(tr), len(i18n.LANGUAGES))
-        for f in tr:
-            self.assertEqual(len(f.inputs), 1)
-            self.assertIn(f.inputs[0]._id, ref_ids)  # dosya da kayıt da aynı değer
-        uret = [f for f in self.demo.fns.values() if getattr(f.fn, "__name__", "") == "_clone_generate"
-                or getattr(getattr(f.fn, "__wrapped__", None), "__name__", "") == "_clone_generate"]
-        for f in uret:
-            self.assertIn(f.inputs[1]._id, ref_ids)
-
     def test_recording_is_checked_like_a_file(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
         model = SimpleNamespace(tts_model=SimpleNamespace(sample_rate=48000), generate=Mock(return_value=np.zeros(4800)))
-        uygun = recorder_wav(self.tmp / "audio.wav", 8)  # Gradio kaydı: 44.1 kHz stereo 16-bit
+        uygun = recorder_wav(self.tmp / f"{app.REF_MIK_DOSYA}.wav", 8)
         dosya = self.tmp / "yuklenen.wav"
         shutil.copy(uygun, dosya)
         with patch.object(app, "OUTPUT_DIR", self.tmp / "out"), patch.object(app, "get_model", return_value=model):
             for ref in (uygun, str(dosya)):
                 list(app._clone_generate("Merhaba.", ref, "Nötr", None))
+                # Klonlama sonucu bugünkü yol: referans aynen modele gider (hazırlanmış kopya değil).
                 self.assertEqual(model.generate.call_args.kwargs.get("reference_wav_path"), ref)
         for sn, lead, tail in ((31, 0.6, 0.8), (0.4, 0.1, 0.1)):  # 30 sn üstü / 1 sn altı: ikisi de aynı ret
             kayit = recorder_wav(self.tmp / f"audio-{sn}.wav", sn, lead_s=lead, tail_s=tail)
@@ -404,6 +255,19 @@ class CloneReferenceMicTests(unittest.TestCase):
                     with self.assertRaisesRegex(app.gr.Error, "1–30 saniyelik"):
                         app.kuyruga_ekle_klon_ui("Merhaba.", ref, "Nötr", "")
 
+    def test_short_reference_still_clones(self):
+        # 8 sn altı: kütüphaneye eklenemez ama klonlama çalışır (Yusuf'un durumu).
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        model = SimpleNamespace(tts_model=SimpleNamespace(sample_rate=48000), generate=Mock(return_value=np.zeros(4800)))
+        kisa = recorder_wav(self.tmp / f"{app.REF_MIK_DOSYA}.wav", 5)
+        with patch.object(app, "OUTPUT_DIR", self.tmp / "out"):
+            durum = app.ref_check_ui(kisa)
+            self.assertFalse(durum[5]["interactive"])
+            with patch.object(app, "get_model", return_value=model):
+                list(app._clone_generate("Merhaba.", kisa, "Nötr", "Bu benim sesim."))
+        self.assertEqual(model.generate.call_args.kwargs.get("prompt_wav_path"), kisa)
+
     def test_auto_transcribe_runs_on_the_recording(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -413,25 +277,12 @@ class CloneReferenceMicTests(unittest.TestCase):
             self.assertEqual(app.auto_transcribe(kayit), "Bu benim sesim.")
         self.assertEqual(whisper.transcribe.call_args.args[0], kayit)  # kaydın kendisi, değişmeden
 
-    def test_clone_texts_translated_without_em_dash(self):
-        kaynak = json.loads((ROOT / "locales" / "_kaynak.json").read_text(encoding="utf-8"))
-        self.assertNotIn("Örnek sesi yükleyin", kaynak)  # yerine "... ya da kaydedin"
-        for k in CLONE_KEYS:
-            self.assertIn(k, kaynak)
-            self.assertNotIn("\u2014", k)
-        for lang in i18n.LANGUAGES:
-            if lang == i18n.DEFAULT:
-                continue
-            d = json.loads((ROOT / "locales" / f"{lang}.json").read_text(encoding="utf-8"))
-            for k in CLONE_KEYS:
-                with self.subTest(dil=lang, anahtar=k[:30]):
-                    self.assertTrue(d.get(k, "").strip())
-                    self.assertNotIn("\u2014", d[k])
-                    self.assertEqual(re.findall(r"\{[^{}]*\}", k), re.findall(r"\{[^{}]*\}", d[k]))
-        for lang in ("tr", "en", "ar"):
-            with i18n.use(lang):
-                for h in (app._clone_mic_hint_html(), app._mic_status_html("klon")):
-                    self.assertNotIn("\u2014", h)
+    def test_audio_prep_reports_trim_offset(self):
+        kayit = recorder_wav(self.tmp / "audio.wav", 10, lead_s=1.0, tail_s=1.0)
+        info = audio_prep.analyze(kayit)
+        self.assertAlmostEqual(info["raw_duration"], 12, places=2)
+        self.assertAlmostEqual(info["offset"], 0.95, delta=0.06)  # 50 ms pay
+        self.assertAlmostEqual(info["duration"], 10.1, delta=0.1)
 
 
 class MacPackagingTests(unittest.TestCase):

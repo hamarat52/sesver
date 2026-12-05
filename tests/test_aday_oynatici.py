@@ -91,10 +91,11 @@ class YeniSesBastanTests(unittest.TestCase):
 
     def test_every_output_player_resets_position_on_new_audio(self):
         cikti = self.audios(True)
-        # Ses Kütüphanesi (üretilen, efektli), 4 aday, hazırlanan kayıt, klon, Hızlı Mod, kuyruk ve
-        # Ses Klonlama → kütüphaneye kaydet aralık önizlemesi: dil başına 11. (1.4.4 tur 2: hazır ses
-        # örneği artık oynatıcı bileşeni değil, kartın sağ üstündeki oynat düğmesi; bkz. _KART_JS.)
-        self.assertEqual(len(cikti), 11 * 11)
+        # Ses Kütüphanesi (üretilen, efektli), 4 aday, klon, Hızlı Mod ve kuyruk: dil başına 9. (1.4.4 tur 2:
+        # hazır ses örneği artık oynatıcı bileşeni değil, kartın sağ üstündeki oynat düğmesi; bkz. _KART_JS.
+        # 1.4.5: Dosya yükle'nin ve klon kütüphane bölümünün "hazırlanan kayıt" önizlemeleri kalktı; referans
+        # ve bölüm _REF_JS'in kendi oynatıcısında dinlenir.)
+        self.assertEqual(len(cikti), 9 * 11)
         deps = self.reset_deps()
         for c in cikti:
             with self.subTest(etiket=c["props"].get("label"), id=c["id"]):

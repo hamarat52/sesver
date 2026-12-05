@@ -57,14 +57,22 @@ def decode(path):
     return np.concatenate(chunks).astype(np.float32), sr
 
 
-def trim_silence(audio, sr, top_db=40):
+def trim_bounds(audio, sr, top_db=40):
+    """Baştaki ve sondaki sessizlik kırpılınca kalan bölümün örnek sınırları (başlangıç, bitiş).
+
+    Konuşmanın iki yanında 50 ms pay bırakılır. Boş seste (0, 0)."""
     import librosa
 
     if not len(audio):
-        return audio
+        return 0, 0
     _trimmed, (start, end) = librosa.effects.trim(audio, top_db=top_db, frame_length=2048, hop_length=512)
     pad = int(0.05 * sr)
-    return audio[max(start - pad, 0): min(end + pad, len(audio))]
+    return max(start - pad, 0), min(end + pad, len(audio))
+
+
+def trim_silence(audio, sr, top_db=40):
+    start, end = trim_bounds(audio, sr, top_db)
+    return audio[start:end]
 
 
 def level_warnings(audio):
@@ -78,10 +86,13 @@ def level_warnings(audio):
 
 
 def analyze(path):
-    """Çöz + sessizliği kırp. Dönüş: ses, sr, süre, uyarılar."""
-    audio, sr = decode(path)
-    audio = trim_silence(audio, sr)
+    """Çöz + sessizliği kırp. Dönüş: ses, sr, süre, uyarılar; ayrıca ham (kırpılmamış) ses,
+    ham süre ve kırpılan bölümün ham kayıttaki başlangıcı (offset, sn)."""
+    raw, sr = decode(path)
+    start, end = trim_bounds(raw, sr)
+    audio = raw[start:end]
     duration = len(audio) / float(sr)
+    extra = {"raw": raw, "raw_duration": len(raw) / float(sr), "offset": start / float(sr)}
     if duration < 1.0:
         raise PrepError("Kayıtta konuşma bulunamadı ya da çok kısa.")
     warnings = level_warnings(audio)
@@ -89,7 +100,7 @@ def analyze(path):
         warnings.append(f"Kayıt {duration:.1f} sn; en az {MIN_SECONDS:.0f} sn olmalı.")
     elif duration > MAX_SECONDS:
         warnings.append(f"Kayıt {duration:.1f} sn; en fazla {MAX_SECONDS:.0f} sn. Kullanılacak aralığı seçin.")
-    return {"audio": audio, "sr": sr, "duration": duration, "warnings": warnings}
+    return {"audio": audio, "sr": sr, "duration": duration, "warnings": warnings, **extra}
 
 
 def cut(audio, sr, start_s, end_s):

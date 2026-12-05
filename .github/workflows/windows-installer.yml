@@ -983,10 +983,10 @@ jobs:
 
   # 1.4.2: mikrofonla kayıt, gerçek SesVer penceresinde (desktop.py: pywebview + Edge WebView2).
   # Gerçek mikrofon yok: WebView2 sahte ses cihazı, otomatik izin ve CDP portuyla başlatılır;
-  # tools/mikrofon_duman.py CDP ile iki alanı dener:
-  # Ses Oluştur → Dosya yükle (Kaydet → ~9,5 sn → Durdur; kayıt dosya yüklemeyle aynı hazırlıktan
-  # geçmeli: WAV satırı, ileti yok) ve Ses Klonlama → Referans ses (mikrofon simgesi → Kaydet → Durdur;
-  # kayıt yerel sunucuya yüklenmeli ve indirilen WAV 1–30 sn olmalı).
+  # tools/mikrofon_duman.py CDP ile Ses Klonlama → Referans ses kartını dener (1.4.5; Ses Oluştur →
+  # Dosya yükle kalktı): Mikrofonla kaydet → cihaz listesi → Kaydı başlat → ~9,5 sn → Durdur; kayıt yerel
+  # sunucuya yüklenmeli, sunucu hazırlığından geçmeli (hazır kartı, rozetler, Kütüphaneye ekle açık) ve
+  # indirilen WAV 1–30 sn olmalı. Cihaz adları (izin sonrası) sonuç JSON'una yazılır.
   # WebView2 bayrakları SesVer'in kodunda YOKTUR (son kullanıcıda port/sahte cihaz açılamaz); yalnız
   # duman adımı, bu tek kullanımlık makinede HKLM ilkesi olarak yazar. Ortam değişkeni
   # (WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS) burada işe yaramaz: GitHub'ın Windows makineleri yönetici
@@ -1099,7 +1099,7 @@ jobs:
             Copy-Item 'sesver_log.txt' (Join-Path $env:RUNNER_TEMP 'sesver-mikrofon-sesver_log.txt') -ErrorAction SilentlyContinue
           }
           $neden = switch ($kod) {
-            1 { 'sekmeye bağlanıldı, Ses Oluştur ya da Ses Klonlama kaydı geçmedi' }
+            1 { 'sekmeye bağlanıldı, Ses Klonlama referans kaydı geçmedi' }
             2 { 'SesVer 300 sn içinde açılmadı' }
             4 { 'SesVer açık ama WebView2 hata ayıklama portu ya da SesVer sekmesi gelmedi (WebView2 bayrakları uygulanmadı; tanı yukarıda)' }
             5 { 'duman aracında beklenmeyen hata (Python istisnası yukarıda)' }
@@ -1107,7 +1107,7 @@ jobs:
           }
           if ($kod -ne 0) { throw "Mikrofon duman testi başarısız (çıkış kodu ${kod}: $neden)" }
           $global:LASTEXITCODE = 0
-          Write-Host 'Mikrofon duman testi BAŞARILI: SesVer penceresinde (WebView2) Kaydet → Durdur; Ses Oluştur kaydı dosya yüklemeyle aynı hazırlıktan geçti, Ses Klonlama referans kaydı 1–30 sn WAV olarak yüklendi.'
+          Write-Host 'Mikrofon duman testi BAŞARILI: SesVer penceresinde (WebView2) Ses Klonlama › Referans ses: Kaydı başlat → Durdur; kayıt 1–30 sn WAV olarak yüklendi ve sunucu hazırlığından geçti (kütüphaneye eklenebilir).'
 
       - name: Mikrofon duman testi kanıtı
         if: always()
