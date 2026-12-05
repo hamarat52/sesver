@@ -142,14 +142,16 @@ class ModeTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in seeder.call_args_list], [55, 66, 77, 88])
 
     def test_upload_save_requires_consent_and_text(self):
+        # 1.4.5: kendi kaydınız Ses Klonlama › Referans ses kartından kütüphaneye eklenir (eski Dosya yükle).
         wav = self.tmp / "up.wav"
         sf.write(wav, (0.1 * np.random.randn(16000 * 10)).astype(np.float32), 16000)
+        durum = app.ref_check_ui(str(wav))[0]
         with self.assertRaisesRegex(app.gr.Error, "izin"):
-            app.save_uploaded_ui(str(wav), "Metin.", "Benim Sesim", "", "", False)
-        with self.assertRaisesRegex(app.gr.Error, "boş"):
-            app.save_uploaded_ui(str(wav), "  ", "Benim Sesim", "", "", True)
-        _v, vid, _t, _m = app.save_uploaded_ui(str(wav), "Metin.", "Benim Sesim", "", "", True)
-        voice = vl.get_voice(vid)
+            app.ref_lib_save_ui(durum, "", "Metin.", "", "Benim Sesim", "", "", False)
+        with self.assertRaisesRegex(app.gr.Error, "metni gerekli"):
+            app.ref_lib_save_ui(durum, "", "  ", "", "Benim Sesim", "", "", True)
+        out = app.ref_lib_save_ui(durum, "", "Metin.", "", "Benim Sesim", "", "", True)
+        voice = vl.get_voice(out[1])
         self.assertEqual(voice["kaynak"], "yüklendi")
         self.assertFalse(voice["hazir"])
 
@@ -177,9 +179,11 @@ class ModeTests(unittest.TestCase):
         demo = app.build_app()
         tabs = [c["props"].get("label") for c in demo.config["components"] if c.get("type") == "tabitem"]
         self.assertEqual(tabs[:1], ["Ses Kütüphanesi"])
-        for label in ("Ses Oluştur", "Seçimlerle tarif et", "Dosya yükle", "Ses Klonlama"):
+        for label in ("Ses Oluştur", "Ses Klonlama"):
             self.assertIn(label, tabs)
-        self.assertNotIn("Normal Ses Üretimi", tabs)
+        # 1.4.5: Ses Oluştur yalnız tarifle ses yaratır; Dosya yükle alt sekmesi (ve alt sekme çubuğu) yok.
+        for label in ("Dosya yükle", "Seçimlerle tarif et", "Normal Ses Üretimi"):
+            self.assertNotIn(label, tabs)
         apis = [d.get("api_name") for d in demo.config["dependencies"]]
         self.assertIn("generate_audio", apis)
         self.assertIn("clone_audio", apis)

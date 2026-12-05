@@ -253,29 +253,29 @@ class AppIntegrationTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_prepared_copies_go_to_temp_not_outputs(self):
-        kayit = _wav(self.oturum / "ozet" / "audio.wav", sn=10)
-        full, prepared, *_ = app.mic_analyze_ui(kayit)
-        for y in (full, prepared):
+        kayit = _wav(self.oturum / "ozet" / "audio.wav", sn=25)  # 20 sn üstü: bölüm kopyası da yazılır
+        durum = app.ref_check_ui(kayit)[0]
+        bolum = app._ref_bolum(durum, "2-14")
+        for y in (durum["full"], bolum):
             self.assertTrue(gecici._icinde(y, self.oturum / gecici.HAZIRLIK_ADI), y)
         self.assertFalse((self.tmp / "outputs").exists() and any((self.tmp / "outputs").iterdir()))
 
     def test_saving_a_voice_deletes_temp_copies_and_keeps_the_voice(self):
-        kayit = _wav(self.oturum / "ozet" / "audio.wav", sn=12)
-        full, prepared, *_ = app.mic_analyze_ui(kayit)
+        # 1.4.5 (Ses Klonlama › Kütüphaneye ekle): ses voices/ altına kopyalanınca bölüm kopyası silinir;
+        # referans kaydı ve hazırlanmış tam kopyası klonlama için ekranda kaldığından durur (2 saat / kapanış).
+        kayit = _wav(self.oturum / "ozet" / "audio.wav", sn=25)
+        durum = app.ref_check_ui(kayit)[0]
         cikti = _wav(self.tmp / "outputs" / "ai-ile-uretildi-1.wav")
-        # İzin kutucuğu işaretli değil: kaydetme reddedilir, HİÇBİR şey silinmez.
+        once = set((self.oturum / gecici.HAZIRLIK_ADI).iterdir())
+        # İzin kutucuğu işaretli değil: ekleme reddedilir, HİÇBİR şey silinmez, bölüm kopyası da yazılmaz.
         with self.assertRaisesRegex(app.gr.Error, "izin"):
-            app.save_uploaded_and_clean_ui(prepared, "Merhaba bu benim sesim.", "Sesim", "", "", False,
-                                           full, None, kayit)
-        for y in (kayit, full, prepared):
+            app.ref_lib_save_ui(durum, "2-14", "", "Merhaba bu benim sesim.", "Sesim", "", "", False)
+        self.assertEqual(set((self.oturum / gecici.HAZIRLIK_ADI).iterdir()), once)
+        out = app.ref_lib_save_ui(durum, "2-14", "", "Merhaba bu benim sesim.", "Sesim", "", "", True)
+        self.assertEqual(set((self.oturum / gecici.HAZIRLIK_ADI).iterdir()), once)  # bölüm kopyası silindi
+        for y in (kayit, durum["full"]):
             self.assertTrue(Path(y).exists(), y)
-        out = app.save_uploaded_and_clean_ui(prepared, "Merhaba bu benim sesim.", "Sesim", "", "", True,
-                                             full, None, kayit)
-        self.assertEqual(out[4:], (None, None, None, None, None))  # u_full, u_prepared, u_preview, u_file, u_mic
-        for y in (kayit, full, prepared):
-            self.assertFalse(Path(y).exists(), y)
         ses = vl.get_voice(out[1])
-        self.assertTrue((self.tmp / "voices" / "seslerim").is_dir())
         self.assertEqual(ses["ad"], "Sesim")
         self.assertTrue(any((self.tmp / "voices" / "seslerim").rglob("ref.wav")))  # kaydedilen ses yerinde
         self.assertTrue(Path(cikti).exists())                              # outputs/ korunur
@@ -307,13 +307,14 @@ class WiringTests(unittest.TestCase):
         self.assertIs(gecici._alan._blocks, self.demo)
 
     def test_save_event_cleans_temp_copies(self):
-        fns = [f for f in self.demo.fns.values() if f.fn is app.save_uploaded_and_clean_ui]
-        self.assertGreaterEqual(len(fns), 1)
+        # 1.4.5: Dosya yükle'nin kaydet-ve-temizle olayı kalktı; kütüphaneye ekleme Ses Klonlama'dan, bölüm
+        # kopyasını kendisi siler (ref_lib_save_ui). Eski işlevler hiçbir olaya bağlı değil.
+        for ad in ("save_uploaded_and_clean_ui", "save_uploaded_ui", "save_clone_ref_ui", "upload_analyze_ui"):
+            self.assertFalse(hasattr(app, ad), ad)
+        fns = [f for f in self.demo.fns.values() if getattr(f.fn, "__wrapped__", f.fn) is app.ref_lib_save_ui]
+        self.assertEqual(len(fns), len(app.i18n.LANGUAGES))
         for f in fns:
-            tipler = [type(i).__name__ for i in f.inputs]
-            self.assertEqual(tipler[-2:], ["File", "Audio"])  # dosya kutusu ve mikrofon kaydı da gelir
-            self.assertEqual([type(o).__name__ for o in f.outputs][-2:], ["File", "Audio"])
-        self.assertFalse([f for f in self.demo.fns.values() if f.fn is app.save_uploaded_ui])
+            self.assertEqual(type(f.inputs[0]).__name__, "State")  # hazırlık durumu (tam kopya, uzunluk)
 
     def test_atexit_registered_once(self):
         with patch.object(gecici, "_atexit_kayitli", False), patch.object(gecici.atexit, "register") as reg, \

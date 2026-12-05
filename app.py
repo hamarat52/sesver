@@ -940,54 +940,220 @@ def save_designed_ui(name, aciklama, kategori, picked, cands):
     return _voice_list(), voice["id"], gr.Tabs(selected="lib"), t("Kaydedildi: **{ad}**.", ad=escape(voice["ad"]))
 
 
-# --- Ses oluştur: dosya yükle -------------------------------------------------
-def upload_analyze_ui(path):
-    """Çöz → mono → sessizliği kırp → kontroller.
+# --- Ses Klonlama › Referans ses (1.4.5) --------------------------------------
+# Referans kaydı (dosya ya da mikrofon) 1. adımdaki tek kartta: kaynak seçimi, kayıt, dinleme, kaydın
+# metni ve Ses Kütüphanesi'ne ekleme (Taslak B). Ses Oluştur'daki Dosya yükle sekmesi kalktı; onun
+# yaptığı her şey burada: çözme, mono 16-bit, sessizlik kırpma, seviye uyarıları (audio_prep), yerel
+# Whisper, izin kutucuğu, 8–20 sn kuralı, 20 sn üstünde 8–20 sn'lik bölüm seçme.
+#
+# Kayıt ve cihaz seçimi pencerede/tarayıcıda (_REF_JS): kayıt WAV'a çevrilip gizli referans bileşenine
+# (c_reference, gr.Audio) dosya olarak yüklenir; seçilen dosya da aynı yoldan gider. Klonlama, kuyruk ve
+# Otomatik yazıya dök 1.4.4'teki gibi bu bileşenin değerini kullanır (aynı Gradio ön işlemesi, aynı
+# 1–30 sn denetimi). Kütüphaneye eklenen her zaman referans kayıt ve metnidir, klonun çıktısı değil
+# (klondan klon kaliteyi düşürür). Ekleme bilgileri (ad, kategori, açıklama, izin; uzun kayıtta bölüm ve
+# metni) açılır pencerede istenir. Hazırlık kopyaları SesVer'in geçici klasöründedir (gecici.py).
+REF_MIK_DOSYA = "sesver-mikrofon-kaydi"  # _REF_JS'in mikrofon kaydına verdiği dosya adı (uzantısız)
+REF_DALGA = 96  # karttaki dalga biçiminin çubuk sayısı
+REF_KLON_EN_AZ, REF_KLON_EN_FAZLA = 1.0, 30.0  # generate_audio / kuyruga_ekle_klon_ui ile aynı sınır
 
-    Hazırlanan kopyalar outputs/'a DEĞİL SesVer'in geçici oturum klasörüne (gecici.py) yazılır: bunlar
-    kullanıcının ses kaydının ara kopyalarıdır; ses olarak kaydedilince, uzun süre kullanılmayınca ya
-    da SesVer kapanınca silinir. Kaydedilen ses voices/ altına ayrıca kopyalanır."""
-    if not path:
-        return (None, None, None, "", gr.update(visible=False), gr.update(), gr.update(), "")
-    gecici.dokun(path)
+
+def _ref_tepeler(audio, n=REF_DALGA):
+    """Ham kaydın n parçalık tepe değerleri (0–1; karekök ölçek, sessiz yerler de görünür)."""
+    audio = np.abs(np.asarray(audio, dtype=np.float32))
+    if not len(audio):
+        return [0.0] * n
+    tepe = np.array([float(p.max()) if len(p) else 0.0 for p in np.array_split(audio, n)])
+    en = float(tepe.max()) or 1.0
+    return [round(float(np.sqrt(v / en)), 3) for v in tepe]
+
+
+def _ref_dalga_svg(tepeler, cls="sv-ref-svg"):
+    """Dalga çubukları (SVG). Çalma ilerlemesi ve bölüm dışı _REF_JS'te çubuk sınıflarıyla boyanır."""
+    w, h = 4, 40
+    rects = "".join(f'<rect x="{i * w + 0.8:.1f}" y="{(h - max(2.0, h * v)) / 2:.1f}" width="2.4" '
+                    f'height="{max(2.0, h * v):.1f}" rx="1.2"/>' for i, v in enumerate(tepeler))
+    return (f'<svg class="{cls}" viewBox="0 0 {len(tepeler) * w} {h}" preserveAspectRatio="none" '
+            f'aria-hidden="true">{rects}</svg>')
+
+
+def _ref_sn(sec):
+    return t("{sn} sn", sn=f"{sec:.1f}")
+
+
+def _ref_rozet(text, iyi):
+    return (f'<span class="sv-ref-rozet {"iyi" if iyi else "uyari"}">{_svg(_IC_TIK if iyi else _IC_UYARI)}'
+            f'{escape(text)}</span>')
+
+
+def _ref_not_html(text):
+    """Kütüphane satırındaki sarı tek satır (ör. 8 sn altı)."""
+    return f'<div class="sv-ref-not">{_svg(_IC_UYARI)}<span>{escape(text)}</span></div>' if text else ""
+
+
+def _ref_kutuphane_bas_html(aktif):
+    alt = t("Bu kayıt ve metni Seslerim'e eklenir.") if aktif else t("Ses hazır olunca buradan eklersiniz.")
+    baslik = t("Ses Kütüphanesi'ne ekle")
+    return (f'<div class="sv-ref-kbas{"" if aktif else " pasif"}"><span class="sv-head-ic">{_svg(_IC_LIB)}</span>'
+            f'<div><h4>{escape(baslik)}</h4><p>{escape(alt)}</p></div></div>')
+
+
+def _ref_kisa_ileti(sec):
+    return t("Kütüphane için en az 8 sn gerekir; bu kayıt {sec} sn (sessizlik hariç). Klonlamak için yeterli.",
+             sec=f"{sec:.1f}")
+
+
+def _ref_klon_suresi(path):
+    """generate_audio'nun baktığı süre (sf.info); okunamazsa None."""
     try:
-        info = audio_prep.analyze(path)
-    except audio_prep.PrepError as exc:
-        raise gr.Error(tr_message(str(exc)))
-    hedef = gecici.hazirlik_klasoru()
-    full = str(audio_prep.write_wav(info["audio"], info["sr"], hedef / f"yukleme-{uuid4().hex}-tam.wav"))
-    dur = info["duration"]
-    long_ = dur > audio_prep.MAX_SECONDS
-    if long_:
-        prepared = str(audio_prep.write_wav(audio_prep.cut(info["audio"], info["sr"], 0, audio_prep.MAX_SECONDS),
-                                            info["sr"], hedef / f"yukleme-{uuid4().hex}.wav"))
+        return float(sf.info(path).duration)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _ref_kart_html(ad, mik, sure, rozetler, uyarilar, tepeler, belirtec, kirp=(0.0, 0.0)):
+    """Hazır referans kartı: ad, süre, rozetler, uyarılar, dalga biçimli oynatıcı, yeniden/kaldır.
+
+    data-*: _REF_JS'in çalma, ilerleme ve yeniden kayıt için okuduğu değerler (ham kayıt saniyesi)."""
+    yeniden = t("Yeniden kaydet") if mik else t("Başka dosya seç")
+    kaldir, dinle = t("Kaldır"), t("Kaydı dinle")
+    uyari = "".join(f'<p class="sv-ref-uyari">{_svg(_IC_UYARI)}<span>{escape(u)}</span></p>' for u in uyarilar)
+    return (
+        f'<div class="sv-ref-hazir" data-belirtec="{belirtec}" data-kaynak="{"mik" if mik else "dosya"}" '
+        f'data-sure="{sure:.3f}" data-bas="{kirp[0]:.3f}" data-son="{kirp[1]:.3f}">'
+        f'<div class="sv-ref-ust"><span class="sv-ref-ic">{_svg(_IC_MIC if mik else _IC_DOSYA)}</span>'
+        f'<div class="sv-ref-ad"><b>{escape(ad)}</b><span>{escape(_ref_sn(sure))}</span></div>'
+        f'<button type="button" class="sv-ref-ibtn" data-eylem="yeniden" title="{escape(yeniden)}" '
+        f'aria-label="{escape(yeniden)}">{_svg(_IC_YENIDEN)}</button>'
+        f'<button type="button" class="sv-ref-ibtn" data-eylem="kaldir" title="{escape(kaldir)}" '
+        f'aria-label="{escape(kaldir)}">{_svg(_IC_TRASH)}</button></div>'
+        f'<div class="sv-ref-rozetler">{"".join(rozetler)}</div>{uyari}'
+        f'<div class="sv-ref-oynatici"><button type="button" class="sv-ref-oynat" data-eylem="oynat" '
+        f'aria-label="{escape(dinle)}" aria-pressed="false">{_svg(_IC_PLAY_FILL, "sv-ic sv-ic-play")}'
+        f'{_svg(_IC_PAUSE_FILL, "sv-ic sv-ic-pause")}</button>'
+        f'<div class="sv-ref-dalga" data-eylem="atla">{_ref_dalga_svg(tepeler)}</div>'
+        f'<span class="sv-ref-zaman">0:00 / {int(round(sure)) // 60}:{int(round(sure)) % 60:02d}</span></div></div>'
+    )
+
+
+def _ref_aralik_html(tepeler, sure, bas, son, belirtec):
+    """Kütüphane penceresi, 20 sn üstü: dalga üstünde 8–20 sn'lik bölüm penceresi (sürükle / ok tuşları).
+
+    Zamanlar ham kayıt saniyesidir (oynatıcıyla aynı); seçilebilir alan sessizlik kırpılmış bölümdür
+    [bas, son]. _REF_JS seçimi gizli metin kutusuna "a-b" olarak yazar; sunucu _ref_bolum'da keser."""
+    a, b = bas, bas + min(son - bas, audio_prep.MAX_SECONDS)
+    veri = {
+        "etiket": t("Kütüphane bölümü {a}–{b} sn"),
+        "deger": t("{a}–{b} sn · {uzunluk} sn"),
+    }
+    attrs = " ".join(f'data-{k}="{escape(v)}"' for k, v in veri.items())
+    bas_ad, son_ad, dinle = t("Bölüm başı"), t("Bölüm sonu"), t("Bölümü dinle")
+    return (
+        f'<div class="sv-ref-aralik-kap" data-belirtec="{belirtec}" data-sure="{sure:.3f}" data-bas="{bas:.3f}" '
+        f'data-son="{son:.3f}" data-ilk="{a:.1f}-{b:.1f}" data-en-az="{audio_prep.MIN_SECONDS:g}" '
+        f'data-en-fazla="{audio_prep.MAX_SECONDS:g}" {attrs}>'
+        f'<div class="sv-ref-aralik"><span class="sv-ref-aralik-etiket"></span>{_ref_dalga_svg(tepeler)}'
+        f'<div class="sv-ref-secim-pencere" data-tutamak="pencere">'
+        f'<span class="sv-ref-tutamak" data-tutamak="bas" role="slider" tabindex="0" aria-label="{escape(bas_ad)}">'
+        f'</span><span class="sv-ref-tutamak" data-tutamak="son" role="slider" tabindex="0" '
+        f'aria-label="{escape(son_ad)}"></span></div></div>'
+        f'<div class="sv-ref-bolum-bilgi"><span class="sv-fine">{escape(t("Seçilen bölüm"))}</span>'
+        f'<b class="sv-ref-bolum-deger"></b><button type="button" class="sv-ref-mini" data-eylem="bolum-dinle">'
+        f'{_svg(_IC_PLAY_FILL)}{escape(dinle)}</button></div></div>'
+    )
+
+
+def _ref_bos():
+    """Referans yok (ilk açılış, Kaldır): _ref_ciktilar sırasıyla."""
+    gizli = gr.update(visible=False)
+    return ({}, "", gizli, _ref_kutuphane_bas_html(False), "", gr.update(visible=False, interactive=False),
+            gizli, "", "", "", "")
+
+
+def ref_check_ui(reference):
+    """Referans geldi (dosya ya da mikrofon kaydı): kütüphane için hazırla ve kartı çiz.
+
+    Hata penceresi açmaz: kayıt kütüphaneye uygun değilse de klonlama sürer; nedeni kartta ve kütüphane
+    satırında yazar. Dönüş (_ref_ciktilar): durum, kart, metin alanı, kütüphane başlığı, sarı satır,
+    Kütüphaneye ekle düğmesi, penceredeki bölüm grubu, bölüm seçici, seçilen bölüm, bölümün metni ve notu."""
+    if not reference:
+        return _ref_bos()
+    gecici.dokun(reference)
+    belirtec = uuid4().hex[:12]
+    mik = Path(reference).stem.startswith(REF_MIK_DOSYA)
+    ad = t("Mikrofon kaydı") if mik else Path(reference).name
+    klon = _ref_klon_suresi(reference)
+    if klon is not None and klon > REF_KLON_EN_FAZLA:
+        rozetler = [_ref_rozet(t("Klon için uzun (en fazla 30 sn)"), False)]
+    elif klon is None or klon < REF_KLON_EN_AZ:
+        rozetler = [_ref_rozet(t("Klon için uygun değil"), False)]
     else:
-        prepared = full
-    lines = [t("Süre (sessizlik kırpıldı): **{sec} sn** · mono, 16-bit WAV'a çevrildi.", sec=f"{dur:.1f}")]
-    lines += [f"⚠️ {escape(tr_message(w))}" for w in info["warnings"]]
-    lines.append(t(audio_prep.CLEAN_NOTE))
-    end = min(dur, audio_prep.MAX_SECONDS)
-    return (full, prepared, prepared, "  \n".join(lines), gr.update(visible=long_),
-            gr.update(maximum=round(dur, 1), value=0), gr.update(maximum=round(dur, 1), value=round(end, 1)), "")
+        rozetler = [_ref_rozet(t("Klona uygun"), True)]
+    acik = gr.update(visible=True)
+    try:
+        info = audio_prep.analyze(reference)
+    except audio_prep.PrepError as exc:
+        ileti = tr_message(str(exc))
+        kart = _ref_kart_html(ad, mik, klon or 0.0, rozetler, [ileti], [0.0] * REF_DALGA, belirtec)
+        return ({"belirtec": belirtec}, kart, acik, _ref_kutuphane_bas_html(True), _ref_not_html(ileti),
+                gr.update(visible=True, interactive=False), gr.update(visible=False), "", "", "", "")
+    sr, dur, lead = info["sr"], info["duration"], info["offset"]
+    sure = info["raw_duration"]
+    hedef = gecici.hazirlik_klasoru()
+    full = str(audio_prep.write_wav(info["audio"], sr, hedef / f"yukleme-{uuid4().hex}-tam.wav"))
+    long_ = dur > audio_prep.MAX_SECONDS
+    kisa = dur < audio_prep.MIN_SECONDS
+    if long_:
+        rozetler.append(_ref_rozet(t("Kütüphane için bölüm seçin"), False))
+    elif kisa:
+        rozetler.append(_ref_rozet(t("Kütüphane için kısa"), False))
+    else:
+        rozetler.append(_ref_rozet(t("Kütüphaneye uygun"), True))
+    uyarilar = [tr_message(w) for w in audio_prep.level_warnings(info["audio"])]
+    tepeler = _ref_tepeler(info["raw"])
+    kirp = (lead, lead + dur)
+    durum = {"full": full, "prepared": None if long_ else full, "long": long_, "lead": lead, "dur": dur,
+             "belirtec": belirtec}
+    kart = _ref_kart_html(ad, mik, sure, rozetler, uyarilar, tepeler, belirtec, kirp)
+    aralik = _ref_aralik_html(tepeler, sure, *kirp, belirtec) if long_ else ""
+    ilk = f"{lead:.1f}-{lead + min(dur, audio_prep.MAX_SECONDS):.1f}" if long_ else ""
+    return (durum, kart, acik, _ref_kutuphane_bas_html(True), _ref_not_html(_ref_kisa_ileti(dur) if kisa else ""),
+            gr.update(visible=True, interactive=not kisa), gr.update(visible=long_), aralik, ilk, "", "")
 
 
-def upload_cut_ui(full, start, end):
-    if not full:
-        raise gr.Error(t("Önce bir ses dosyası yükleyin."))
+def ref_clear_ui(text=None):
+    """Kaldır: referans, kart ve kaydın metni boşalır (onay penceresi yok: henüz kütüphanede değil).
+    Yeniden kaydet / başka dosya: aynı, ama kaydın metni yerinde kalır (``text`` verilir)."""
+    return (None, *_ref_bos(), "" if text is None else text)
+
+
+def _ref_bolum(durum, aralik):
+    """Penceredeki bölümü (ham kayıt saniyesi, "a-b") sessizlik kırpılmış kayıttan keser; 8–20 sn denetimi.
+
+    Seçim okunamazsa varsayılan (kırpılmış kaydın ilk 20 sn'si). Dönüş: geçici klasördeki bölüm WAV'ı."""
+    full = (durum or {}).get("full")
+    if not full or not Path(full).is_file():
+        raise gr.Error(t("Önce bir referans ses yükleyin."))
+    lead, dur = float(durum.get("lead") or 0.0), float(durum.get("dur") or 0.0)
+    try:
+        a, b = (float(x) for x in str(aralik or "").split("-", 1))
+        if not (np.isfinite(a) and np.isfinite(b)):
+            raise ValueError
+    except ValueError:
+        a, b = lead, lead + min(dur, audio_prep.MAX_SECONDS)
+    a, b = min(max(a - lead, 0.0), dur), min(max(b - lead, 0.0), dur)
     gecici.dokun(full)
     audio, sr = sf.read(full, dtype="float32")
     try:
-        clip = audio_prep.cut(audio, sr, start, end)
+        clip = audio_prep.cut(audio, sr, round(a, 2), round(b, 2))
     except audio_prep.PrepError as exc:
         raise gr.Error(tr_message(str(exc)))
-    out = str(audio_prep.write_wav(clip, sr, gecici.hazirlik_klasoru() / f"yukleme-{uuid4().hex}.wav"))
-    return out, out, t("Seçilen aralık: {start}–{end} sn ({length} sn).", start=f"{float(start):.1f}",
-                       end=f"{float(end):.1f}", length=f"{float(end) - float(start):.1f}")
+    return str(audio_prep.write_wav(clip, sr, gecici.hazirlik_klasoru() / f"yukleme-{uuid4().hex}.wav"))
 
 
 def upload_transcribe_ui(prepared):
+    """Bölümün metni (yerel Whisper + konuşma oranı notu)."""
     if not prepared:
-        raise gr.Error(t("Önce bir ses dosyası yükleyin."))
+        raise gr.Error(t("Önce bir referans ses yükleyin."))
     gecici.dokun(prepared)
     try:
         text, ratio = transcribe_with_info(prepared)
@@ -1003,124 +1169,68 @@ def upload_transcribe_ui(prepared):
     return text, note + " " + t("Metni kayıtla birebir aynı olacak şekilde düzeltin.")
 
 
-def save_uploaded_ui(prepared, text, name, aciklama, kategori, consent):
-    if not consent:
-        raise gr.Error(t("Kaydetmek için izin kutucuğunu işaretleyin."))
+def ref_bolum_yazi_ui(durum, aralik):
+    """Penceredeki Otomatik yazıya dök: seçilen bölümün metni (1.4.4'teki gibi bölüm için çalışır)."""
+    return upload_transcribe_ui(_ref_bolum(durum, aralik))
+
+
+def ref_lib_open_ui(durum):
+    """Kütüphaneye ekle: pencere açılır (form görünür). Girdiler Vazgeç/Esc ile kaybolmaz."""
+    durum = durum or {}
+    if not durum.get("full"):
+        raise gr.Error(t("Önce bir referans ses yükleyin."))
+    if float(durum.get("dur") or 0.0) < audio_prep.MIN_SECONDS - 0.05:
+        raise gr.Error(_ref_kisa_ileti(float(durum["dur"])))
+    return gr.update(visible=True), gr.update(visible=True), gr.update(visible=False)
+
+
+def _kutuphaneye_ekle(prepared, text, name, aciklama, kategori):
+    """Seslerim'e ekler (eski Dosya yükle'nin kaydetme kuralları: 8–20 sn, ad, kategori). Dönüş: ses."""
     if not prepared or not Path(prepared).is_file():
-        raise gr.Error(t("Önce bir ses dosyası yükleyin."))
-    if not (text or "").strip():
-        raise gr.Error(t("Kaydın metni boş olamaz; devam kipi bu metinle çalışır."))
+        raise gr.Error(t("Önce bir referans ses yükleyin."))
     dur = sf.info(prepared).duration
     if not audio_prep.MIN_SECONDS - 0.05 <= dur <= audio_prep.MAX_SECONDS + 0.05:
         raise gr.Error(t("Kayıt {sec} sn; 8–20 sn arası olmalı.", sec=f"{dur:.1f}"))
     try:
-        voice = vlib.save_voice(ad=name, ref_wav=prepared, ref_text=text, kaynak="yüklendi",
-                                aciklama=aciklama, kategori=(kategori or "").strip() or "Genel")
+        return vlib.save_voice(ad=name, ref_wav=prepared, ref_text=text, kaynak="yüklendi",
+                               aciklama=aciklama, kategori=(kategori or "").strip() or "Genel")
     except (vlib.VoiceError, PermissionError) as exc:
         raise _voice_error(exc)
-    return _voice_list(), voice["id"], gr.Tabs(selected="lib"), t("Kaydedildi: **{ad}**.", ad=escape(voice["ad"]))
 
 
-def save_uploaded_and_clean_ui(prepared, text, name, aciklama, kategori, consent, full, file_value, mic_value):
-    """Kaydet + kaydın geçici kopyalarını sil: ses voices/ altına kopyalandı (vlib.save_voice), geçici
-    klasördeki mikrofon kaydına / yüklenen dosyaya ve hazırlık kopyalarına gerek kalmadı. Kaydetme
-    başarısızsa (izin kutucuğu, süre, ad) hiçbir şey silinmez. Silinen dosyalar ekrandan da kalkar."""
-    sonuc = save_uploaded_ui(prepared, text, name, aciklama, kategori, consent)
-    gecici.sil(prepared, full, file_value, mic_value)
-    return (*sonuc, None, None, None, None, None)
+def ref_lib_save_ui(durum, aralik, prompt_text, range_text, name, aciklama, kategori, consent):
+    """Penceredeki Kütüphaneye ekle: referansı (20 sn üstündeyse seçilen bölümü) Seslerim'e ekler.
 
-
-# --- Ses Klonlama: referansı kütüphaneye kaydet (1.4.4) ----------------------
-# Kaydedilen, klonun üretilmiş çıktısı DEĞİL Ses Klonlama'daki referans kayıt ve metnidir (klondan klon
-# kaliteyi düşürür). Kurallar Dosya yükle ile aynıdır: aynı hazırlık (audio_prep: çözme, mono 16-bit,
-# sessizlik kırpma), aynı 8–20 sn sınırı, izin kutucuğu, boş olmayan metin ve sonunda aynı save_uploaded_ui.
-# Referans klon için 1–30 sn geçerli kalır; kütüphane sınırı dışındaysa ileti nedenini ve ne yapılacağını
-# söyler, 20 sn üstünde kullanılacak aralık seçilir. Hazırlık kopyaları SesVer'in geçici klasöründedir
-# (gecici.py); kaydedince ekrandaki referans silinmez, sekmedeki çalışma (metin, referans, üretilen ses) kalır.
-def _clone_lib_short_msg(sec):
-    return t("Referans kayıt {sec} sn (sessizlik kırpıldı). Kütüphane için en az 8 sn gerekir. Klonlamak için "
-             "bu kayıt yine kullanılabilir; kaydetmek için 1. adımda 8–20 saniyelik bir kayıt yükleyin ya da "
-             "kaydedin.", sec=f"{sec:.1f}")
-
-
-def clone_lib_check_ui(reference):
-    """Referans değişti (yükleme, mikrofon, temizleme): kütüphane için hazırla ve süreyi söyle.
-
-    Hata penceresi açmaz: kayıt kütüphaneye uygun değilse bile klonlama sürer; ileti kaydetme alanında
-    durur. Dönüş: tam kopya, kaydedilecek kopya, aralık önizlemesi, ileti, aralık grubu, başlangıç,
-    bitiş, aralık iletisi, uzun mu, aralığın metni, Ses Kütüphanesi'ne git satırı."""
-    gizli = gr.update(visible=False)
-    if not reference:
-        return (None, None, None, t("Önce bir referans ses yükleyin."), gizli, gr.update(), gr.update(), "",
-                False, "", gizli)
-    gecici.dokun(reference)
-    try:
-        info = audio_prep.analyze(reference)
-    except audio_prep.PrepError as exc:
-        return (None, None, None, f"⚠️ {escape(tr_message(str(exc)))}", gizli, gr.update(), gr.update(), "",
-                False, "", gizli)
-    hedef = gecici.hazirlik_klasoru()
-    dur = info["duration"]
-    full = str(audio_prep.write_wav(info["audio"], info["sr"], hedef / f"yukleme-{uuid4().hex}-tam.wav"))
-    long_ = dur > audio_prep.MAX_SECONDS
-    if long_:
-        prepared = str(audio_prep.write_wav(audio_prep.cut(info["audio"], info["sr"], 0, audio_prep.MAX_SECONDS),
-                                            info["sr"], hedef / f"yukleme-{uuid4().hex}.wav"))
-        lines = [t("Referans kayıt {sec} sn (sessizlik kırpıldı). Kütüphanede en fazla 20 sn kullanılır: "
-                   "aşağıdan 8–20 saniyelik aralığı seçin ve o aralığın metnini yazın.", sec=f"{dur:.1f}")]
-    elif dur < audio_prep.MIN_SECONDS:
-        prepared = full
-        lines = [_clone_lib_short_msg(dur)]
-    else:
-        prepared = full
-        lines = [t("Referans kayıt {sec} sn (sessizlik kırpıldı): kütüphaneye kaydedilebilir.", sec=f"{dur:.1f}")]
-    lines += [f"⚠️ {escape(tr_message(w))}" for w in audio_prep.level_warnings(info["audio"])]
-    return (full, prepared, prepared if long_ else None, "  \n".join(lines), gr.update(visible=long_),
-            gr.update(maximum=round(dur, 1), value=0),
-            gr.update(maximum=round(dur, 1), value=round(min(dur, audio_prep.MAX_SECONDS), 1)), "", long_, "",
-            gizli)
-
-
-def save_clone_ref_ui(prepared, prompt_text, range_text, long_, name, aciklama, kategori, consent):
-    """Ses Klonlama'daki referansı (20 sn üstündeyse seçilen aralığı) Seslerim'e kaydeder.
-
-    Metin: kayıt 8–20 sn ise 2. adımdaki referans metni, aralık seçildiyse o aralığın metni. Sekme
-    değişmez; ses Seslerim'e eklenip Ses Kütüphanesi'nde seçili olur."""
+    Metin: kayıt 8–20 sn ise karttaki "Kayıtta ne söyleniyor?", bölüm seçildiyse o bölümün metni.
+    Başarıda pencere "Kütüphaneye eklendi" hâline geçer (Bu sesle seslendir), ses Ses Kütüphanesi'nde
+    seçili olur, form bir sonraki ekleme için boşalır. Hatada pencere ve girdiler yerinde kalır.
+    Dönüş: ses listesi, seçili ses, form, eklendi bölümü, eklendi metni, ad, açıklama, izin, eklenen ses."""
+    durum = durum or {}
     if not consent:
-        raise gr.Error(t("Kaydetmek için izin kutucuğunu işaretleyin."))
-    if not prepared or not Path(prepared).is_file():
+        raise gr.Error(t("Kütüphaneye eklemek için izin kutucuğunu işaretleyin."))
+    if not durum.get("full"):
         raise gr.Error(t("Önce bir referans ses yükleyin."))
+    if float(durum.get("dur") or 0.0) < audio_prep.MIN_SECONDS - 0.05:
+        raise gr.Error(_ref_kisa_ileti(float(durum["dur"])))
+    long_ = bool(durum.get("long"))
     text = range_text if long_ else prompt_text
     if not (text or "").strip():
         if long_:
-            raise gr.Error(t("Kütüphaneye kaydetmek için seçilen aralığın metni gerekli: yazın ya da Otomatik "
-                             "yazıya dök'e basın. Devam kipi bu metinle çalışır."))
-        raise gr.Error(t("Kütüphaneye kaydetmek için referans sesin metni gerekli: 2. adımda yazın ya da "
-                         "Otomatik yazıya dök'e basın. Devam kipi bu metinle çalışır."))
+            raise gr.Error(t("Kütüphaneye eklemek için seçilen bölümün metni gerekli: yazın ya da Otomatik yazıya "
+                             "dök'e basın."))
+        raise gr.Error(t("Kütüphaneye eklemek için kaydın metni gerekli: kartta “Kayıtta ne söyleniyor?” alanına "
+                         "yazın ya da Otomatik yazıya dök'e basın."))
+    prepared = _ref_bolum(durum, aralik) if long_ else durum.get("prepared")
     gecici.dokun(prepared)
-    dur = sf.info(prepared).duration
-    if dur < audio_prep.MIN_SECONDS - 0.05:
-        raise gr.Error(_clone_lib_short_msg(dur))
-    voices, voice_id, _sekme, _ileti = save_uploaded_ui(prepared, text, name, aciklama, kategori, consent)
-    ad = (vlib.get_voice(voice_id) or {}).get("ad") or name
-    return (voices, voice_id, t("Kaydedildi: **{ad}**. Ses artık Ses Kütüphanesi'nde, Seslerim'de seçili. Bu "
-                                "sekmedeki metin, referans ve üretilen ses yerinde duruyor.", ad=escape(ad)),
-            gr.update(visible=True))
-
-
-# --- Ses oluştur: mikrofonla kaydet ------------------------------------------
-# Kayıt pencerede/tarayıcıda alınır; Gradio kaydedicisi WAV'a çevirip yalnız bu bilgisayardaki sunucuya
-# (127.0.0.1) gönderir. Sonrası dosya yüklemeyle AYNI: upload_analyze_ui (çöz, mono 16-bit, sessizlik
-# kırpma, seviye uyarıları, 8–20 sn kuralı), aynı Whisper ve aynı izin kutucuklu kaydetme.
-# Son kullanılan kaynak geçerlidir: biri gelince öbür kutu boşaltılır (ekranda iki farklı kayıt kalmasın).
-def file_analyze_ui(path):
-    """Dosya yüklendi: hazırlık + mikrofon kutusunu boşalt."""
-    return (*upload_analyze_ui(path), None)
-
-
-def mic_analyze_ui(path):
-    """Mikrofon kaydı bitti: dosya yüklemeyle aynı hazırlık + dosya kutusunu boşalt."""
-    return (*upload_analyze_ui(path), None)
+    voice = _kutuphaneye_ekle(prepared, text, name, aciklama, kategori)
+    if long_:
+        gecici.sil(prepared)  # bölüm kopyası voices/ altına kopyalandı
+    eklendi = (f'<div class="sv-ref-eklendi"><span class="sv-ref-eklendi-ic">{_svg(_IC_TIK)}</span>'
+               f'<h3>{escape(t("Kütüphaneye eklendi"))}</h3><p>'
+               + t("<b>{ad}</b> Seslerim'e eklendi. Ses Kütüphanesi'nde bu sesle istediğiniz metni "
+                   "seslendirebilirsiniz.", ad=escape(voice["ad"])) + "</p></div>")
+    return (_voice_list(), voice["id"], gr.update(visible=False), gr.update(visible=True), eklendi, "", "", False,
+            voice["id"])
 
 
 # --- Görünüm --------------------------------------------------------------
@@ -1169,48 +1279,32 @@ def _head(icon, title, text, step=None):
     )
 
 
-def _mic_intro_html():
-    """Dosya kutusuyla mikrofon kaydedicisi arasındaki ayraç ve kısa yönerge."""
-    # Düğme adları Gradio kaydedicisinin kendi çevirileridir (TR: Kaydet / Durdur; çevirilerde o dilin adları).
-    hint = t("Kaydet'e basın, 8–20 saniye konuşun ve Durdur'a basın. Dinleyin; beğenmezseniz silip "
-             "yeniden kaydedin. Kayıt yalnız bu bilgisayarda kalır.")
-    return (f'<div class="sv-or"><span>{escape(t("ya da"))}</span></div>'
-            f'<div class="sv-mic-head"><h4>{_svg(_IC_MIC)}{escape(t("Mikrofonla kaydedin"))}</h4>'
-            f'<p>{escape(hint)}</p></div>')
+_IC_TIK = '<path d="m5 12.5 4.5 4.5L19 7.5"/>'
+_IC_UYARI = '<path d="M12 3.5 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2v.3"/>'
+_IC_YENIDEN = '<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4.5h4.5"/>'
+_IC_DOSYA = ('<path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-10z"/><path d="M14 3.5v5h5"/>'
+             '<path d="M9.5 16v-3M12 17v-5M14.5 16v-3"/>')
+_IC_ASAGI = '<path d="m6 9 6 6 6-6"/>'
+_IC_YUKLE = '<path d="M12 16V4m-5 5 5-5 5 5M5 20h14"/>'
+_IC_PAUSE_FILL = ('<rect x="6.5" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/>'
+                  '<rect x="13.5" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/>')
+
+# Kayıt sürerken süre iletisi: (üst sınır sn, ileti anahtarı, ton). Ses Klonlama referansı 1–30 sn kabul
+# (generate_audio), 3–15 sn önerilir. Cetvel 0–36 sn; turuncu bant önerilen 3–15 sn; 8 = kütüphane alt sınırı.
+_REF_KURAL = [[1, "cshort", "short"], [3, "cbrief", "short"], [15.05, "ok", "ok"], [30.05, "clong", "long"],
+              [1e9, "cover", "over"]]
+_REF_CETVEL = 36
+_REF_IMLER = (0, 3, 8, 15, 20, 30)
+REF_KAYIT_EN_FAZLA = 60  # sn: unutulan kayıt büyümesin diye kayıt burada kendiliğinden durur
 
 
-def _clone_mic_hint_html():
-    """Ses Klonlama referans alanının altı: mikrofon kaynağına nasıl geçileceği."""
-    hint = t("Mikrofonla kaydetmek için kutunun altındaki mikrofon simgesine, sonra Kaydet'e basın. "
-             "3–15 saniye konuşup Durdur'a basın; dinleyin, beğenmezseniz silip yeniden kaydedin. "
-             "Kayıt yalnız bu bilgisayarda kalır.")
-    return f'<p class="sv-mic-note">{_svg(_IC_MIC)}<span>{escape(hint)}</span></p>'
+def _ref_kaydedici_html():
+    """Referans kartının kaydedici bölümü (_REF_JS sürer): boş (Dosya seç / Mikrofonla kaydet), mikrofon
+    seçimi, kayıt sürüyor ve hazırlanıyor hâlleri. Hazır kartı sunucu çizer (_ref_kart_html).
 
-
-# Süre göstergesi kuralları: (üst sınır sn, ileti anahtarı, ton). Saniye ilk sınırın altındaysa o
-# satır geçerli. "ok" tonu mercan, "long"/"over" koyu; diğerleri gri. scale: çubuğun dolduğu saniye;
-# band: önerilen aralık (çubukta açık mercan şerit).
-_MIC_RULES = {
-    # Ses Oluştur → Dosya yükle: 8–20 sn (audio_prep.MIN_SECONDS / MAX_SECONDS).
-    "yukle": {"steps": [[8, "short", "short"], [20.05, "ok", "ok"], [1e9, "long", "long"]],
-              "scale": 25, "band": (8, 20)},
-    # Ses Klonlama referansı: 1–30 sn kabul (generate_audio), 3–15 sn önerilir.
-    "klon": {"steps": [[1, "cshort", "short"], [3, "cbrief", "short"], [15.05, "ok", "ok"],
-                       [30.05, "clong", "long"], [1e9, "cover", "over"]],
-             "scale": 36, "band": (3, 15)},
-}
-
-
-def _mic_status_html(kind="yukle"):
-    """Kaydedicinin altı: canlı süre göstergesi ve izin/cihaz iletisi.
-
-    kind: "yukle" (Ses Oluştur, 8–20 sn) ya da "klon" (Ses Klonlama referansı, 1–30 sn, 3–15 önerilir).
-    Metinler bu sayfanın dilinde data-* özniteliklerinde durur; _MIC_JS durumu bunlardan yazar
-    ({sn} yerine saniye). İleti seçimi: SesVer penceresi (window.pywebview) Mac/Windows ayar yolunu,
-    tarayıcı adres çubuğunu söyler. Kaydedici ile kutusu belge sırasıyla eşleşir: her .sv-mic'in
-    kutusu ondan sonra gelen ilk .sv-mic-status'tur.
-    """
-    rules = _MIC_RULES[kind]
+    Metinler bu sayfanın dilinde data-* özniteliklerinde durur; _REF_JS iletileri bunlardan yazar ({sn},
+    {n} yer tutucu). İzin iletisi SesVer penceresinde (window.pywebview) Mac/Windows ayar yolunu, tarayıcıda
+    adres çubuğunu söyler. Dalga, cetvel ve süre her dilde soldan sağa çizilir (medya zaman ekseni)."""
     data = {
         "wait": t("Mikrofon izni bekleniyor. Açılan pencerede izin verin."),
         "denied-mac": t("Mikrofon izni verilmedi. Sistem Ayarları > Gizlilik ve Güvenlik > Mikrofon'da SesVer'i "
@@ -1225,29 +1319,68 @@ def _mic_status_html(kind="yukle"):
         "unsupported": t("Bu pencerede mikrofon kaydı kullanılamıyor. Dosya yükleyerek devam edin."),
         "error": t("Mikrofon açılamadı. Tekrar deneyin ya da dosya yükleyin."),
         "ok": t("{sn} sn · süre uygun"),
+        "cshort": t("{sn} sn · en az 1 sn gerekir"),
+        "cbrief": t("{sn} sn · kabul edilir; 3–15 sn önerilir"),
+        "clong": t("{sn} sn · kabul edilir; 3–15 sn daha iyi sonuç verir"),
+        "cover": t("{sn} sn · 30 sn'yi geçti; silip daha kısa kaydedin"),
+        "varsayilan": t("Varsayılan mikrofon"),
+        "numarali": t("Mikrofon {n}"),
+        "tur": t("Yalnız WAV, MP3 ve M4A dosyaları kabul edilir."),
+        "yuklenemedi": t("Kayıt yüklenemedi. Tekrar deneyin ya da başka bir dosya seçin."),
+        "dinle": t("Kaydı dinle"),
+        "duraklat": t("Duraklat"),
+        "steps": json.dumps(_REF_KURAL),
+        "en-fazla": str(REF_KAYIT_EN_FAZLA),
+        "cetvel": str(_REF_CETVEL),
     }
-    if kind == "yukle":
-        data.update({
-            "short": t("{sn} sn · en az 8 sn konuşun"),
-            "long": t("{sn} sn · 20 sn'yi geçti, kullanılacak aralığı sonra seçersiniz"),
-        })
-    else:
-        data.update({
-            "cshort": t("{sn} sn · en az 1 sn gerekir"),
-            "cbrief": t("{sn} sn · kabul edilir; 3–15 sn önerilir"),
-            "clong": t("{sn} sn · kabul edilir; 3–15 sn daha iyi sonuç verir"),
-            "cover": t("{sn} sn · 30 sn'yi geçti; silip daha kısa kaydedin"),
-        })
-    data["steps"] = json.dumps(rules["steps"])
-    data["scale"] = str(rules["scale"])
     attrs = " ".join(f'data-{k}="{escape(v)}"' for k, v in data.items())
-    lo, hi = rules["band"]
-    band = (f'--sv-band-a: {lo / rules["scale"] * 100:.2f}%; '
-            f'--sv-band-w: {(hi - lo) / rules["scale"] * 100:.2f}%')
-    return (f'<div class="sv-mic-status sv-mic-status-{kind}" {attrs}>'
-            f'<div class="sv-mic-meter" hidden><div class="sv-mic-bar" style="{band}"><i></i></div>'
-            '<span class="sv-mic-time"></span></div>'
-            '<p class="sv-mic-msg" role="status" aria-live="polite"></p></div>')
+    seviye = "".join(f'<i style="height:{5 + i * 0.95:.1f}px"></i>' for i in range(14))
+    canli = _ref_dalga_svg([0.0] * 100, "sv-ref-svg sv-ref-canli-svg")
+    p = lambda x: f"{x / _REF_CETVEL * 100:.2f}%"  # noqa: E731
+    imler = "".join(f'<span class="sv-ref-im" style="left:{p(x)}">{x}</span>' for x in _REF_IMLER)
+    cetvel = (f'<div class="sv-ref-cetvel" aria-hidden="true"><div class="sv-ref-hat"></div>'
+              f'<div class="sv-ref-bant" style="left:{p(3)};width:{p(12)}"></div><div class="sv-ref-dolu"></div>'
+              f'<div class="sv-ref-imlec"></div>{imler}</div>')
+    baslat, durdur, mikrofon = t("Kaydı başlat"), t("Durdur"), t("Mikrofon")
+    return (
+        f'<div class="sv-ref-kayitci" {attrs}>'
+        '<input type="file" class="sv-ref-dosya-girdi" tabindex="-1" aria-hidden="true" hidden '
+        'accept=".wav,.mp3,.m4a,audio/wav,audio/x-wav,audio/mpeg,audio/mp4,audio/x-m4a">'
+        '<div class="sv-ref-bos"><div class="sv-ref-secim">'
+        f'<button type="button" class="sv-ref-karo" data-eylem="dosya"><span class="sv-ref-karo-ic">{_svg(_IC_YUKLE)}'
+        f'</span><b>{escape(t("Dosya seç"))}</b><span>{escape(t("ya da buraya sürükleyin"))}</span>'
+        '<small>WAV · MP3 · M4A</small></button>'
+        f'<button type="button" class="sv-ref-karo vurgu" data-eylem="mikrofon"><span class="sv-ref-karo-ic">'
+        f'{_svg(_IC_MIC)}</span><b>{escape(t("Mikrofonla kaydet"))}</b>'
+        f'<span>{escape(t("Konuşun, durdurun, dinleyin"))}</span><small>{escape(t("1–30 sn"))}</small></button>'
+        f'</div><p class="sv-ref-ince sv-ref-orta">{escape(t("Kayıt ve dosya yalnız bu bilgisayarda kalır."))}</p></div>'
+        '<div class="sv-ref-mik">'
+        f'<div class="sv-ref-kaynak"><span>{escape(t("Kaynak"))}</span>'
+        f'<button type="button" class="sv-ref-hap" data-eylem="dosya">{_svg(_IC_YUKLE)}{escape(t("Dosya"))}</button>'
+        f'<span class="sv-ref-hap secili">{_svg(_IC_MIC)}{escape(mikrofon)}</span></div>'
+        f'<div class="sv-ref-cihaz-alan"><span class="sv-ref-etiket" id="sv-ref-cihaz-etiket">{escape(mikrofon)}</span>'
+        '<div class="sv-ref-secici"><button type="button" class="sv-ref-secici-kutu" data-eylem="menu" '
+        'aria-haspopup="listbox" aria-expanded="false" aria-labelledby="sv-ref-cihaz-etiket sv-ref-cihaz-ad">'
+        f'{_svg(_IC_MIC)}<span class="sv-ref-ad" id="sv-ref-cihaz-ad">{escape(data["varsayilan"])}</span>'
+        f'{_svg(_IC_ASAGI)}</button><ul class="sv-ref-menu" role="listbox" aria-labelledby="sv-ref-cihaz-etiket" '
+        'hidden></ul></div></div>'
+        f'<div class="sv-ref-kayit-ust"><span class="sv-ref-rozet kayit">{escape(t("Kaydediliyor"))}</span>'
+        f'<span class="sv-ref-cihaz">{_svg(_IC_MIC)}<span class="sv-ref-ad"></span></span></div>'
+        '<div class="sv-ref-sayac">0:00</div>'
+        f'<div class="sv-ref-canli">{canli}</div>'
+        f'<div class="sv-ref-dugmeler"><span class="sv-ref-seviye" aria-hidden="true">{seviye}</span>'
+        f'<button type="button" class="sv-ref-vazgec" data-eylem="vazgec">{escape(t("Vazgeç"))}</button>'
+        f'<button type="button" class="sv-ref-yuvarlak bas" data-eylem="baslat" aria-label="{escape(baslat)}"><i></i>'
+        f'</button><span class="sv-ref-yuvarlak-yazi bas" aria-hidden="true">{escape(baslat)}</span>'
+        f'<button type="button" class="sv-ref-yuvarlak dur" data-eylem="durdur" aria-label="{escape(durdur)}"><i></i>'
+        f'</button><span class="sv-ref-yuvarlak-yazi dur" aria-hidden="true">{escape(durdur)}</span></div>'
+        f'{cetvel}'
+        f'<p class="sv-ref-ince sv-ref-orta sv-ref-bant-yazi">{escape(t("Turuncu bant en iyi süre: 3–15 sn."))}</p>'
+        '<p class="sv-ref-ince sv-ref-orta sv-ref-sure-yazi" aria-live="polite"></p></div>'
+        f'<div class="sv-ref-yukleniyor" role="status"><span class="sv-ref-donen"></span>'
+        f'{escape(t("Kayıt hazırlanıyor…"))}</div>'
+        '<p class="sv-ref-ileti" role="status" aria-live="polite" hidden></p></div>'
+    )
 
 
 # --- Şemsiye marka imzası (HamaratLabs) -------------------------------
@@ -1598,9 +1731,6 @@ html, body, gradio-app { background: var(--sv-cream) !important; }
 /* Ayarlar: herkesin tanıdığı dişli çark (1.4.4; eski simge güneşe benziyordu). Sağ üstteki giriş de aynı. */
 #sv-tabs [role="tab"]:nth-child(6), .sv-top-ayarlar { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z'/><circle cx='12' cy='12' r='3'/></svg>"); }
 /* İç sekmeler (Ses Oluştur): ikonsuz, sola dayalı, daha küçük hap. */
-#sv-subtabs > .tab-wrapper { justify-content: flex-start; margin: 0 0 18px; }
-#sv-subtabs [role="tab"]::before { display: none !important; }
-#sv-subtabs [role="tab"] { padding: 8px 16px !important; font-size: .88rem !important; }
 #sv-tabs [role="tab"]:hover { color: var(--sv-ink) !important; background: rgba(23,19,15,.04) !important; }
 #sv-tabs [role="tab"].selected { color: #fff !important; background: var(--sv-ink) !important;
   box-shadow: 0 6px 16px -8px rgba(23,19,15,.7); }
@@ -1777,11 +1907,6 @@ body.sv-rtl textarea, body.sv-rtl input[type="text"] { unicode-bidi: plaintext; 
 .sv-ic-download { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 4v11m-5-5 5 5 5-5M5 20h14'/></svg>"); }
 .sv-ic-undo { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M9 14 4 9l5-5'/><path d='M4 9h10.5a5.5 5.5 0 0 1 0 11H11'/></svg>"); }
 .sv-ic-refresh { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 11a8 8 0 0 0-14.5-4.5L4 8m0-4v4h4M4 13a8 8 0 0 0 14.5 4.5L20 16m0 4v-4h-4'/></svg>"); }
-.sv-transcribe-row { align-items: flex-end !important; }
-/* Dar panelde metin kutusu "Otomatik yazıya dök"ün yanında ~160 px'e sıkışıyordu (1.4.3): satır 480 px'ten
-   darsa kutu tam satır, düğme altında. */
-.sv-transcribe-row { flex-wrap: wrap !important; row-gap: 10px !important; }
-.sv-transcribe-row > :first-child { flex-basis: calc((480px - 100%) * 999) !important; max-width: 100%; }
 
 /* --- Sonuç kartı --------------------------------------------------- */
 .sv-status { padding: 13px 15px 13px 40px !important; border-radius: 14px !important; position: relative;
@@ -1821,7 +1946,6 @@ body.sv-rtl textarea, body.sv-rtl input[type="text"] { unicode-bidi: plaintext; 
   min-height: 132px; padding: 10px !important; border-radius: 16px !important; overflow: hidden;
   background: var(--sv-soft) !important; border: 1px dashed var(--sv-line-2) !important;
   transition: border-color .2s, background .2s; }
-.sv-panel .block.sv-upload:hover { border-color: rgba(242,92,59,.55) !important; background: #FFF9F6 !important; }
 .sv-audio label[data-testid="block-label"] { position: static !important; background: transparent !important;
   border: 0 !important; box-shadow: none !important; padding: 2px 4px 6px !important; font-size: .78rem !important;
   font-weight: 600 !important; color: var(--sv-muted) !important; }
@@ -1986,57 +2110,11 @@ body.sv-rtl .sv-vpick { direction: rtl; }
 .sv-fx-row { flex-wrap: nowrap !important; align-items: center !important; gap: 10px !important; }
 .sv-fx .sv-acc { margin-bottom: 4px; }
 
-/* --- Dosya yükleme -------------------------------------------------- */
+/* --- Dosya kutusu (Kuyruk > dosyadan içe aktar) ve izin kutucuğu ------ */
 .sv-panel .block.sv-file { min-height: 120px; padding: 10px !important; border-radius: 16px !important;
   background: var(--sv-soft) !important; border: 1px dashed var(--sv-line-2) !important; }
 .sv-panel .block.sv-file:hover { border-color: rgba(242,92,59,.55) !important; background: #FFF9F6 !important; }
 .sv-consent label { font-size: .9rem !important; font-weight: 600 !important; color: var(--sv-ink) !important; }
-
-/* --- Mikrofonla kayıt (Dosya yükle → 1) ------------------------------ */
-.sv-or { display: flex; align-items: center; gap: 12px; color: var(--sv-muted); font-size: .78rem; font-weight: 600; }
-.sv-or::before, .sv-or::after { content: ""; flex: 1; height: 1px; background: var(--sv-line); }
-.sv-mic-head h4 { display: flex; align-items: center; gap: 8px; margin: 0 0 3px; font-size: .95rem; font-weight: 650;
-  color: var(--sv-ink); }
-.sv-mic-head h4 .sv-ic { width: 17px; height: 17px; color: var(--sv-coral); }
-.sv-mic-head p { margin: 0; font-size: .85rem; line-height: 1.5; color: var(--sv-muted); }
-/* Duraklat yok: süre göstergesi kesintisiz kaydı ölçer (8–20 sn kısa bir kayıt). Mikrofon seçici izin
-   verilmeden "mikrofon yok" der; izin gelince (seçenekler dolunca) görünür. */
-.sv-mic .pause-button, .sv-mic .resume-button, .sv-mic .stop-button-paused { display: none !important; }
-/* Gradio'nun Kaydet/Durdur düğmesi 80 px sabit: Durdur ve uzun çeviriler taşmasın. */
-.sv-mic .record-button, .sv-mic .stop-button { width: auto !important; min-width: 80px; padding-inline: 8px 12px !important; }
-.sv-mic .mic-select:disabled { display: none !important; }
-.sv-mic-status { display: flex; flex-direction: column; gap: 8px; }
-.sv-mic-meter { display: flex; align-items: center; gap: 12px; }
-.sv-mic-meter[hidden] { display: none; }
-.sv-mic-bar { position: relative; flex: 1; height: 8px; border-radius: 999px; overflow: hidden;
-  background: var(--sv-line); }
-.sv-mic-bar::before { content: ""; position: absolute; top: 0; bottom: 0; inset-inline-start: var(--sv-band-a, 32%);
-  width: var(--sv-band-w, 48%); background: rgba(242, 92, 59, .16); }
-.sv-mic-bar i { position: absolute; top: 0; bottom: 0; inset-inline-start: 0; width: 0; border-radius: inherit;
-  background: #9C918A; transition: width .1s linear; }
-.sv-mic-meter[data-tone="ok"] .sv-mic-bar i { background: var(--sv-coral); }
-.sv-mic-meter[data-tone="long"] .sv-mic-bar i { background: #B5452B; }
-.sv-mic-meter[data-tone="over"] .sv-mic-bar i { background: #8A2E17; }
-.sv-mic-meter[data-tone="over"] .sv-mic-time { color: #8A2E17; }
-.sv-mic-note { display: flex; align-items: flex-start; gap: 8px; margin: 0; font-size: .85rem; line-height: 1.5;
-  color: var(--sv-muted); }
-.sv-mic-note .sv-ic { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--sv-coral); }
-body.sv-rtl .sv-mic-note { direction: rtl; text-align: right; }
-/* Ses Klonlama referansı: dosya / mikrofon kaynak seçici simgeleri biraz daha büyük ve okunur. */
-.sv-mic-ref .source-selection { gap: 6px; }
-.sv-mic-ref .source-selection button.icon { width: 30px !important; height: 30px !important; padding: 5px !important;
-  border-radius: 10px; color: var(--sv-ink-2) !important; }
-.sv-mic-ref .source-selection button.icon:hover { background: #FFF1EC; color: var(--sv-coral) !important; }
-.sv-mic-time { font-size: .82rem; font-weight: 600; color: var(--sv-ink-2); font-variant-numeric: tabular-nums; }
-.sv-mic-meter.is-live .sv-mic-time::before { content: ""; display: inline-block; width: 8px; height: 8px;
-  margin-inline-end: 6px; border-radius: 50%; background: var(--sv-coral); animation: sv-mic-blink 1s infinite; }
-@keyframes sv-mic-blink { 50% { opacity: .2; } }
-@media (prefers-reduced-motion: reduce) { .sv-mic-meter.is-live .sv-mic-time::before { animation: none; } }
-.sv-mic-msg { margin: 0; font-size: .85rem; line-height: 1.5; color: #8A2E17; }
-.sv-mic-msg:empty { display: none; }
-.sv-mic-status.has-msg .sv-mic-msg { padding: 10px 12px; border-radius: 12px; background: #FFF1EC;
-  border: 1px solid rgba(242, 92, 59, .35); }
-body.sv-rtl .sv-mic-head, body.sv-rtl .sv-mic-msg, body.sv-rtl .sv-mic-meter { direction: rtl; text-align: right; }
 
 /* --- Mobil --------------------------------------------------------- */
 @media (max-width: 860px) {
@@ -2045,7 +2123,6 @@ body.sv-rtl .sv-mic-head, body.sv-rtl .sv-mic-msg, body.sv-rtl .sv-mic-meter { d
   .sv-actionbar { flex-wrap: wrap !important; }
   .sv-actionbar > * { flex: 1 1 100% !important; }
   .sv-actionbar .sv-btn-primary { width: 100%; }
-  .sv-transcribe-row { flex-wrap: wrap !important; }
   .sv-info { grid-template-columns: 1fr; }
   #sv-tabs [role="tab"] { padding: 9px 13px 9px 11px !important; font-size: .86rem !important; gap: 6px; }
   #sv-tabs [role="tab"]::before { width: 15px; height: 15px; }
@@ -2379,8 +2456,266 @@ body.sv-rtl .sv-modal-text { direction: rtl; text-align: right; }
 /* Kaydet düğmeleri: kaydetme simgesi (oynat değil). */
 .sv-btn.sv-ic-save { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z'/><path d='M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7'/><path d='M7 3v4a1 1 0 0 0 1 1h7'/></svg>"); }
 
-/* Ses Klonlama: "Bu referansı Ses Kütüphanesi'ne kaydet" hep açık bölüm (akordeon değil). */
-.sv-clone-lib { gap: 16px !important; background: transparent !important; border: 0 !important; padding: 0 !important; }
+
+/* --- Ses Klonlama > Referans ses kartı (1.4.5, Taslak B) ----------------------------------------
+   Tek kart: kaydedici (boş / mikrofon / kayıt / hazırlanıyor, _REF_JS) + hazır kart (sunucu) + kaydın
+   metni + Ses Kütüphanesi'ne ekle satırı. Durum #sv-ref[data-durum]'dadır. */
+.sv-ref { --rec: #D9302A; --ok: #1F9D5A; --ok-bg: #EAF7EF; --warn: #A15C00; --warn-bg: #FFF5E0;
+  --warn-line: #F2C46B; position: relative; gap: 0 !important; padding: 0 !important; background: #fff !important;
+  border: 1px solid var(--sv-line-2) !important; border-radius: 22px !important; box-shadow: var(--sv-shadow-sm);
+  transition: border-color .2s, box-shadow .2s; }
+.sv-ref.sv-ref-surukle { border-color: var(--sv-coral) !important; box-shadow: 0 0 0 4px rgba(242,92,59,.14); }
+.sv-ref .sv-ref-tasiyici, .sv-ref .sv-ref-komut, .sv-ref-aralik-girdi { display: none !important; }
+.sv-ref-kayitci { display: flex; flex-direction: column; gap: 14px; padding: 18px; border-radius: 22px 22px 0 0; }
+.sv-ref[data-durum="hazir"] .sv-ref-kayitci { display: none; }
+.sv-ref[data-durum="mikrofon"] .sv-ref-kayitci, .sv-ref[data-durum="kayit"] .sv-ref-kayitci {
+  background: linear-gradient(180deg, #FFF8F5, #fff 60%); }
+.sv-ref-bos, .sv-ref-mik, .sv-ref-yukleniyor { display: none; flex-direction: column; gap: 14px; }
+.sv-ref:not([data-durum]) .sv-ref-bos, .sv-ref[data-durum="bos"] .sv-ref-bos { display: flex; }
+.sv-ref[data-durum="mikrofon"] .sv-ref-mik, .sv-ref[data-durum="kayit"] .sv-ref-mik { display: flex; }
+.sv-ref[data-durum="hazirlaniyor"] .sv-ref-yukleniyor { display: flex; }
+.sv-ref-ince { margin: 0; font-size: .8rem; line-height: 1.5; color: var(--sv-muted); }
+.sv-ref-orta { text-align: center; }
+.sv-ref .sv-ic { width: 18px; height: 18px; flex: none; }
+
+/* Boş: iki büyük seçenek */
+.sv-ref-secim { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.sv-ref-karo { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; padding: 22px 12px 18px;
+  border-radius: 18px; border: 1.5px dashed var(--sv-line-2); background: var(--sv-soft); color: var(--sv-ink); font: inherit;
+  cursor: pointer; transition: border-color .15s, background .15s, transform .15s var(--sv-ease); }
+.sv-ref-karo:hover { border-color: rgba(242,92,59,.55); background: #FFF9F6; transform: translateY(-1px); }
+.sv-ref-karo:focus-visible { outline: 2px solid var(--sv-coral); outline-offset: 2px; }
+.sv-ref-karo.vurgu { border: 1.5px solid rgba(242,92,59,.35); background: #FFF6F2; }
+.sv-ref-karo-ic { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; margin-bottom: 8px;
+  background: #fff; border: 1px solid var(--sv-line-2); color: var(--sv-ink); box-shadow: var(--sv-shadow-sm); }
+.sv-ref-karo.vurgu .sv-ref-karo-ic { background: var(--rec); border-color: var(--rec); color: #fff; }
+.sv-ref-karo-ic .sv-ic { width: 22px; height: 22px; }
+.sv-ref-karo b { font-size: 1rem; font-weight: 650; }
+.sv-ref-karo span { font-size: .84rem; color: var(--sv-muted); }
+.sv-ref-karo small { margin-top: 6px; font-size: .74rem; font-weight: 600; letter-spacing: .02em; color: var(--sv-ink-2); }
+
+/* Mikrofon: kaynak, cihaz seçici, seviye, başlat / kayıt: sayaç, canlı dalga, durdur */
+.sv-ref-kaynak { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sv-ref-kaynak > span:first-child { margin-inline-end: 4px; font-size: .8rem; font-weight: 600; color: var(--sv-ink-2); }
+.sv-ref-hap { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 13px; border-radius: 999px;
+  border: 1px solid var(--sv-line-2); font: inherit; font-size: .84rem; font-weight: 600; color: var(--sv-muted);
+  background: #fff; cursor: pointer; }
+.sv-ref-hap .sv-ic { width: 15px; height: 15px; }
+button.sv-ref-hap:hover { color: var(--sv-ink); border-color: var(--sv-ink); }
+.sv-ref-hap.secili { background: var(--sv-ink); border-color: var(--sv-ink); color: #fff; cursor: default; }
+.sv-ref-cihaz-alan { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.sv-ref-etiket { font-size: .8rem; font-weight: 600; color: var(--sv-ink-2); letter-spacing: .01em; }
+.sv-ref-secici { position: relative; }
+.sv-ref-secici-kutu { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 0 14px;
+  background: #fff; border: 1px solid var(--sv-line-2); border-radius: 14px; box-shadow: var(--sv-shadow-sm);
+  font: inherit; font-size: .93rem; color: var(--sv-ink); cursor: pointer; text-align: start; }
+.sv-ref-secici-kutu .sv-ref-ad { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-weight: 550; }
+.sv-ref-secici-kutu .sv-ic { color: var(--sv-ink-2); }
+.sv-ref-secici-kutu[aria-expanded="true"] { border-color: var(--sv-ink); box-shadow: 0 0 0 3px rgba(23,19,15,.08); }
+.sv-ref-secici-kutu:focus-visible { outline: 2px solid var(--sv-coral); outline-offset: 2px; }
+.sv-ref-secici-kutu:disabled { background: var(--sv-soft); color: var(--sv-muted); box-shadow: none; cursor: default; }
+.sv-ref-menu { position: absolute; z-index: 30; left: 0; right: 0; top: calc(100% + 6px); margin: 0; padding: 6px;
+  list-style: none; background: #fff; border: 1px solid var(--sv-line-2); border-radius: 16px;
+  box-shadow: 0 24px 50px -20px rgba(23,19,15,.45); max-height: 260px; overflow-y: auto; }
+.sv-ref-menu li { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; font-size: .9rem;
+  cursor: pointer; }
+.sv-ref-menu li .sv-ref-ad { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.sv-ref-menu li[aria-selected="true"] { background: var(--sv-soft); font-weight: 600; }
+.sv-ref-menu li.etkin, .sv-ref-menu li:hover { background: #F3EFEA; }
+.sv-ref-menu li .sv-ref-tik { width: 16px; height: 16px; color: var(--sv-coral); stroke-width: 2.6; visibility: hidden; }
+.sv-ref-menu li[aria-selected="true"] .sv-ref-tik { visibility: visible; }
+.sv-ref-kayit-ust { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.sv-ref-cihaz { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: .8rem; color: var(--sv-muted);
+  white-space: nowrap; overflow: hidden; }
+.sv-ref-cihaz .sv-ref-ad { overflow: hidden; text-overflow: ellipsis; }
+.sv-ref-cihaz .sv-ic { width: 15px; height: 15px; }
+.sv-ref-sayac { text-align: center; font-size: 2.6rem; font-weight: 650; letter-spacing: -0.03em; line-height: 1;
+  font-variant-numeric: tabular-nums; color: var(--sv-ink); }
+.sv-ref-dugmeler { position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 6px 0 2px; }
+.sv-ref-seviye { position: absolute; inset-inline-start: 0; top: 30px; display: flex; align-items: flex-end; gap: 3px; height: 18px; }
+.sv-ref-seviye i { width: 4px; border-radius: 2px; background: #DCD4CB; transition: background .08s; }
+.sv-ref-seviye i.acik { background: var(--ok); }
+.sv-ref-vazgec { position: absolute; inset-inline-start: 0; top: 22px; min-height: 40px; padding: 0 6px; border: 0;
+  background: none; font: inherit; font-size: .9rem; font-weight: 600; color: var(--sv-ink-2); cursor: pointer; }
+.sv-ref-vazgec:hover { color: var(--sv-ink); text-decoration: underline; text-underline-offset: 3px; }
+.sv-ref-yuvarlak { display: grid; place-items: center; width: 68px; height: 68px; padding: 0; border-radius: 50%; cursor: pointer;
+  background: #fff; border: 1px solid var(--sv-line-2); box-shadow: 0 10px 24px -12px rgba(23,19,15,.5);
+  transition: transform .15s var(--sv-ease); }
+.sv-ref-yuvarlak:hover { transform: scale(1.04); }
+.sv-ref-yuvarlak:focus-visible, .sv-ref-vazgec:focus-visible, .sv-ref-hap:focus-visible { outline: 2px solid var(--sv-coral); outline-offset: 3px; }
+.sv-ref-yuvarlak.bas i { width: 30px; height: 30px; border-radius: 50%; background: var(--rec); }
+.sv-ref-yuvarlak.dur { background: var(--sv-ink); border-color: var(--sv-ink);
+  box-shadow: 0 0 0 6px rgba(229,55,42,.16), 0 10px 24px -12px rgba(23,19,15,.6); }
+.sv-ref-yuvarlak.dur i { width: 22px; height: 22px; border-radius: 5px; background: #fff; }
+.sv-ref-yuvarlak-yazi { font-size: .88rem; font-weight: 650; color: var(--sv-ink); }
+.sv-ref[data-durum="mikrofon"] .sv-ref-kayit-ust, .sv-ref[data-durum="mikrofon"] .sv-ref-sayac,
+.sv-ref[data-durum="mikrofon"] .sv-ref-canli, .sv-ref[data-durum="mikrofon"] .sv-ref-vazgec,
+.sv-ref[data-durum="mikrofon"] .dur, .sv-ref[data-durum="mikrofon"] .sv-ref-sure-yazi,
+.sv-ref[data-durum="kayit"] .sv-ref-kaynak, .sv-ref[data-durum="kayit"] .sv-ref-cihaz-alan,
+.sv-ref[data-durum="kayit"] .sv-ref-seviye, .sv-ref[data-durum="kayit"] .bas,
+.sv-ref[data-durum="kayit"] .sv-ref-bant-yazi { display: none !important; }
+
+/* Dalga, cetvel (her dilde soldan sağa: medya zaman ekseni) */
+.sv-ref-svg { display: block; width: 100%; height: 48px; }
+.sv-ref-svg rect { fill: #CFC6BD; }
+.sv-ref-svg rect.ilerle { fill: var(--sv-coral); }
+.sv-ref-svg rect.disari { fill: #E6E0DA; }
+.sv-ref-svg rect.canli { fill: var(--rec); }
+.sv-ref-canli-svg rect { fill: #ECE7E1; }
+.sv-ref-canli, .sv-ref-cetvel, .sv-ref-oynatici, .sv-ref-aralik { direction: ltr; }
+.sv-ref-canli .sv-ref-svg { height: 52px; }
+.sv-ref-cetvel { position: relative; height: 34px; }
+.sv-ref-hat, .sv-ref-bant, .sv-ref-dolu { position: absolute; top: 8px; height: 6px; border-radius: 6px; }
+.sv-ref-hat { left: 0; right: 0; background: #ECE6DF; }
+.sv-ref-bant { background: rgba(242,92,59,.35); }
+.sv-ref-dolu { left: 0; width: 0; background: var(--rec); }
+.sv-ref-imlec { position: absolute; top: 3px; left: 0; width: 3px; height: 16px; border-radius: 2px; background: var(--sv-ink);
+  display: none; }
+.sv-ref[data-durum="kayit"] .sv-ref-imlec { display: block; }
+.sv-ref-im { position: absolute; top: 19px; transform: translateX(-50%); font-size: .68rem; color: var(--sv-muted);
+  font-variant-numeric: tabular-nums; }
+.sv-ref-im:first-of-type { transform: none; }
+.sv-ref-ileti { margin: 0; padding: 10px 12px; border-radius: 12px; font-size: .85rem; line-height: 1.5; color: #8A2E17;
+  background: #FFF1EC; border: 1px solid rgba(242,92,59,.35); }
+.sv-ref[data-durum="hazir"] .sv-ref-ileti { display: none; }
+.sv-ref-yukleniyor { flex-direction: row !important; align-items: center; justify-content: center; gap: 10px; min-height: 96px;
+  font-size: .9rem; font-weight: 600; color: var(--sv-ink-2); }
+.sv-ref-donen { width: 18px; height: 18px; border-radius: 50%; border: 2.5px solid #F0D5CC; border-top-color: var(--sv-coral);
+  animation: sv-ref-don .8s linear infinite; }
+@keyframes sv-ref-don { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .sv-ref-donen { animation: none; } }
+
+/* Hazır kart (sunucu çizer) */
+.sv-ref-kart-kap:empty, .sv-ref-kart-kap .html-container:empty { display: none !important; }
+.sv-ref-hazir { display: flex; flex-direction: column; gap: 14px; padding: 18px 18px 14px; }
+.sv-ref-ust { display: flex; align-items: center; gap: 10px; }
+.sv-ref-ic { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; background: #FFF3EE;
+  color: var(--sv-coral); flex: none; }
+.sv-ref-ad { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.sv-ref-ad b { font-size: .98rem; font-weight: 650; color: var(--sv-ink); overflow-wrap: anywhere; }
+.sv-ref-ad span { font-size: .8rem; color: var(--sv-muted); font-variant-numeric: tabular-nums; }
+.sv-ref-ibtn { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; flex: none;
+  background: #fff; border: 1px solid var(--sv-line-2); color: var(--sv-ink-2); cursor: pointer;
+  transition: border-color .15s, color .15s, transform .15s var(--sv-ease); }
+.sv-ref-ibtn .sv-ic { width: 17px; height: 17px; }
+.sv-ref-ibtn:hover { border-color: var(--sv-ink); color: var(--sv-ink); transform: translateY(-1px); }
+.sv-ref-ibtn[data-eylem="kaldir"]:hover { border-color: #D8452A; color: #C23A20; }
+.sv-ref-ibtn:focus-visible, .sv-ref-oynat:focus-visible, .sv-ref-mini:focus-visible { outline: 2px solid var(--sv-coral); outline-offset: 2px; }
+.sv-ref-rozetler { display: flex; gap: 6px; flex-wrap: wrap; margin-top: -4px; }
+.sv-ref-rozet { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; font-size: .76rem;
+  font-weight: 600; background: var(--sv-soft); border: 1px solid var(--sv-line); color: var(--sv-ink-2); white-space: nowrap; }
+.sv-ref-rozet .sv-ic { width: 13px; height: 13px; stroke-width: 2.4; }
+.sv-ref-rozet.iyi { background: var(--ok-bg); border-color: rgba(31,157,90,.25); color: #146B3C; }
+.sv-ref-rozet.uyari { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn); }
+.sv-ref-rozet.kayit { background: #FDECEA; border-color: rgba(229,55,42,.3); color: #B3261B; }
+.sv-ref-rozet.kayit::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--rec);
+  box-shadow: 0 0 0 4px rgba(229,55,42,.18); animation: sv-ref-yanip .9s ease-in-out infinite alternate; }
+@keyframes sv-ref-yanip { to { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .sv-ref-rozet.kayit::before { animation: none; } }
+.sv-ref-uyari { display: flex; align-items: flex-start; gap: 8px; margin: -4px 0 0; font-size: .82rem; line-height: 1.45;
+  color: #6B3E00; }
+.sv-ref-uyari .sv-ic { width: 15px; height: 15px; margin-top: 2px; color: var(--warn); }
+.sv-ref-oynatici { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 14px;
+  background: var(--sv-soft); border: 1px solid var(--sv-line); }
+.sv-ref-oynat { display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 50%;
+  background: var(--sv-ink); color: #fff; flex: none; cursor: pointer; }
+.sv-ref-oynat .sv-ic { width: 18px; height: 18px; }
+.sv-ref-oynat .sv-ic-pause, .sv-ref-oynat[aria-pressed="true"] .sv-ic-play { display: none; }
+.sv-ref-oynat[aria-pressed="true"] .sv-ic-pause { display: block; }
+.sv-ref-dalga { flex: 1; min-width: 0; cursor: pointer; }
+.sv-ref-dalga .sv-ref-svg { height: 44px; }
+.sv-ref-zaman { font-size: .78rem; color: var(--sv-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Kaydın metni (Gradio metin kutusu, kartın içinde) */
+.sv-ref .sv-ref-metin { gap: 10px !important; padding: 0 18px 18px !important; }
+.sv-ref-metin-alt { align-items: center !important; justify-content: space-between !important; flex-wrap: wrap !important;
+  gap: 10px !important; }
+.sv-ref-metin-alt > * { flex: 0 1 auto !important; min-width: 0 !important; width: auto !important; }
+.sv-ref-metin-alt > .sv-btn { margin-inline-start: auto; }
+.sv-ref-metin-alt .sv-fine { margin: 0; }
+
+/* Ses Kütüphanesi'ne ekle satırı */
+.sv-ref .sv-ref-kutuphane { gap: 14px !important; padding: 18px !important; background: var(--sv-soft) !important;
+  border-top: 1px solid var(--sv-line) !important; border-radius: 0 0 22px 22px !important; }
+.sv-ref-kbar { align-items: center !important; justify-content: space-between !important; flex-wrap: wrap !important;
+  gap: 12px !important; }
+.sv-ref-kbar > * { flex: 0 1 auto !important; min-width: 0 !important; width: auto !important; }
+.sv-ref-kbar > .sv-btn { margin-inline-start: auto; }
+.sv-ref-kbas { display: flex; align-items: center; gap: 12px; }
+.sv-ref-kbas .sv-head-ic { background: #fff; }
+.sv-ref-kbas h4 { margin: 0 0 2px; font-size: .98rem; font-weight: 650; color: var(--sv-ink); }
+.sv-ref-kbas p { margin: 0; font-size: .84rem; color: var(--sv-muted); }
+.sv-ref-kbas.pasif { opacity: .55; }
+.sv-btn.sv-ref-ekle { min-height: 46px; padding: 0 18px !important; font-size: .92rem !important; color: var(--sv-ink) !important;
+  background: #fff !important; border: 1.5px solid var(--sv-ink) !important; box-shadow: var(--sv-shadow-sm) !important; }
+.sv-btn.sv-ref-ekle:hover { background: var(--sv-ink) !important; color: #fff !important; transform: translateY(-1px); }
+.sv-btn.sv-ref-ekle[disabled] { opacity: .45; transform: none; background: #fff !important; color: var(--sv-ink) !important;
+  border-color: var(--sv-line-2) !important; box-shadow: none !important; }
+.sv-ic-lib { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='4' y='4' width='6.5' height='6.5' rx='1.6'/><rect x='13.5' y='4' width='6.5' height='6.5' rx='1.6'/><rect x='4' y='13.5' width='6.5' height='6.5' rx='1.6'/><path d='M16.75 14v5.5M14 16.75h5.5'/></svg>"); }
+.sv-ref-not { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 14px; font-size: .88rem;
+  line-height: 1.45; background: var(--warn-bg); border: 1px solid var(--warn-line); color: #6B3E00; }
+.sv-ref-not .sv-ic { width: 17px; height: 17px; color: var(--warn); margin-top: 1px; }
+body.sv-rtl .sv-ref-kayitci, body.sv-rtl .sv-ref-hazir, body.sv-rtl .sv-ref-kbas, body.sv-rtl .sv-ref-not { direction: rtl; }
+
+/* Kütüphane penceresi */
+.sv-modal-box.sv-ref-pencere { width: min(560px, 100%) !important; max-height: calc(100vh - 32px); gap: 0 !important;
+  padding: 22px 22px 0 !important; }
+.sv-ref-pencere .block, .sv-ref-pencere .form { background: transparent !important; border: 0 !important;
+  box-shadow: none !important; padding: 0 !important; border-radius: 0 !important; }
+.sv-ref-pencere .form, .sv-ref-pencere .sv-ref-form, .sv-ref-pencere .sv-ref-bolum { gap: 16px !important; }
+.sv-ref-pencere .sv-ref-form, .sv-ref-pencere .sv-ref-tamam { gap: 16px !important; padding-bottom: 0 !important; }
+.sv-ref-pencere [data-testid="block-info"] { display: inline-block; margin-bottom: 8px !important; font-size: .8rem !important;
+  font-weight: 600 !important; color: var(--sv-ink-2) !important; }
+.sv-ref-pencere textarea, .sv-ref-pencere input[type="text"] { background: var(--sv-soft) !important;
+  border: 1px solid var(--sv-line) !important; border-radius: 14px !important; padding: 12px 15px !important;
+  font-size: 1rem !important; line-height: 1.5 !important; color: var(--sv-ink) !important; box-shadow: none !important; }
+.sv-ref-pencere textarea:focus, .sv-ref-pencere input[type="text"]:focus { outline: none !important; background: #fff !important;
+  border-color: rgba(242,92,59,.55) !important; box-shadow: 0 0 0 4px rgba(242,92,59,.12) !important; }
+.sv-ref-pencere textarea::placeholder { color: #A89E96 !important; }
+.sv-ref-pencere .input-container, .sv-ref-pencere label.container { background: transparent !important; border: 0 !important;
+  box-shadow: none !important; }
+.sv-ref-iki { flex-wrap: wrap !important; gap: 12px !important; }
+.sv-ref-iki > * { flex: 1 1 180px !important; min-width: 0 !important; }
+.sv-ref-pencere .sv-modal-actions { position: sticky; bottom: 0; z-index: 60; width: calc(100% + 44px) !important;
+  max-width: none !important; margin: 2px -22px 0 !important; padding: 14px 22px 18px !important; background: #fff !important;
+  border-top: 1px solid var(--sv-line); border-radius: 0 0 22px 22px; }
+.sv-ref-pencere .sv-modal-actions > .sv-btn { flex: 0 0 auto !important; width: auto !important; }
+.sv-ref-pencere .sv-btn-primary { min-height: 44px; padding: 0 20px !important; font-size: .92rem !important; }
+.sv-ref-pencere .sv-btn-primary.sv-modal-ilk { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M7 4.5v15l12.5-7.5z' fill='black'/></svg>"); }
+.sv-ref-aralik-kap { display: flex; flex-direction: column; gap: 12px; padding: 30px 12px 10px; border-radius: 14px;
+  background: var(--sv-soft); border: 1px solid var(--sv-line); }
+.sv-ref-aralik { position: relative; touch-action: none; user-select: none; -webkit-user-select: none; }
+.sv-ref-aralik .sv-ref-svg { height: 48px; }
+.sv-ref-pencere { --rec: #D9302A; --ok: #1F9D5A; --ok-bg: #EAF7EF; --warn: #A15C00; --warn-bg: #FFF5E0; --warn-line: #F2C46B; }
+.sv-ref-aralik [data-tutamak="pencere"] { position: absolute; top: -6px; bottom: -6px; border: 2px solid var(--sv-coral);
+  border-radius: 10px; background: rgba(242,92,59,.08); cursor: grab; }
+.sv-ref-aralik [data-tutamak="pencere"]:active { cursor: grabbing; }
+.sv-ref-tutamak { position: absolute; top: 50%; width: 14px; height: 32px; margin-top: -16px; border-radius: 6px; background: #fff;
+  border: 2px solid var(--sv-coral); box-shadow: var(--sv-shadow-sm); cursor: ew-resize; }
+.sv-ref-tutamak[data-tutamak="bas"] { left: -8px; }
+.sv-ref-tutamak[data-tutamak="son"] { right: -8px; }
+.sv-ref-tutamak:focus-visible { outline: 2px solid var(--sv-ink); outline-offset: 2px; }
+.sv-ref-aralik-etiket { position: absolute; top: -30px; left: 50%; transform: translateX(-50%); padding: 3px 9px;
+  border-radius: 999px; background: var(--sv-coral); color: #fff; font-size: .72rem; font-weight: 700; white-space: nowrap;
+  pointer-events: none; }
+.sv-ref-bolum-bilgi { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sv-ref-bolum-bilgi .sv-fine { margin: 0; }
+.sv-ref-bolum-bilgi b { font-size: .9rem; font-variant-numeric: tabular-nums; color: var(--sv-ink); }
+.sv-ref-mini { display: inline-flex; align-items: center; gap: 7px; min-height: 34px; margin-inline-start: auto; padding: 0 13px;
+  border-radius: 999px; border: 1px solid var(--sv-line-2); background: #fff; font: inherit; font-size: .82rem; font-weight: 600;
+  color: var(--sv-ink); cursor: pointer; }
+.sv-ref-mini .sv-ic { width: 14px; height: 14px; }
+.sv-ref-mini:hover { border-color: var(--sv-ink); }
+.sv-ref-mini[aria-pressed="true"] { background: var(--sv-ink); color: #fff; border-color: var(--sv-ink); }
+.sv-ref-eklendi { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 8px; padding: 8px 6px 4px; }
+.sv-ref-eklendi-ic { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 50%; background: #EAF7EF;
+  color: #1F9D5A; }
+.sv-ref-eklendi-ic .sv-ic { width: 26px; height: 26px; stroke-width: 2.4; }
+.sv-ref-eklendi h3 { margin: 4px 0 0; font-size: 1.15rem; font-weight: 650; color: var(--sv-ink); }
+.sv-ref-eklendi p { margin: 0; font-size: .95rem; line-height: 1.55; color: var(--sv-ink-2); }
+.sv-ref-tamam .sv-modal-actions { justify-content: center !important; }
+body.sv-rtl .sv-ref-pencere { direction: rtl; }
 """
 
 _THEME = gr.themes.Base(
@@ -2408,125 +2743,699 @@ _THEME = gr.themes.Base(
 # eşleşmediğini) sınar.
 _HAM_ILERLEME = (r"Downloading bytes|Reconstructing|Fetching \d+ files|/\s*\d+\s*steps"
                  r"|\d[\d.]*[kMGT]?/\d[\d.]*[kMGT]?\s*(?:B|it)\b")
-# Mikrofon kaydı (Ses Oluştur → Dosya yükle → 1 ve Ses Klonlama → Referans ses). Gradio kaydedicisinin
-# kendisi değişmez; bu yardımcı yalnız (a) getUserMedia hatasını sayfanın dilinde, nedenine göre (izin /
-# cihaz yok / meşgul / desteklenmiyor) .sv-mic-msg'ye yazar, (b) izin penceresi beklerken ipucu verir ve
-# (c) kayıt sürerken o alanın süre kuralına göre (data-steps, bkz. _MIC_RULES) canlı süre gösterir.
-# Metinler .sv-mic-status'un data-* özniteliklerindedir (bkz. _mic_status_html). Bir sayfada birden çok
-# kaydedici vardır: tıklanan .sv-mic'in kutusu, belge sırasında ondan sonraki ilk .sv-mic-status'tur.
-# Yalnız bir .sv-mic içindeki "kaydet" tıklamasının açtığı istek izlenir.
-_MIC_JS = """
+# Referans ses kartı (1.4.5, Ses Klonlama › 1). Durum makinesi #sv-ref[data-durum]: bos → mikrofon → kayit →
+# hazirlaniyor → hazir (hazır kartı sunucu çizer: ref_check_ui). Yapılanlar:
+# - Dosya: kartın "Dosya seç"i ya da karta sürükle-bırak; yalnız WAV/MP3/M4A.
+# - Mikrofon: izin istenir (getUserMedia), cihaz adları izin sonrası enumerateDevices'tan gelir; ad gelmezse
+#   "Varsayılan mikrofon" / "Mikrofon 2" yazılır. Seçilen cihaz bu bilgisayarda (localStorage) hatırlanır.
+#   Kayıt Web Audio ile ham PCM alınıp tarayıcıda 16-bit mono WAV'a çevrilir (Gradio kaydedicisi gibi;
+#   sunucuda ikinci dönüştürme yok). En fazla REF_KAYIT_EN_FAZLA sn.
+# - Kayıt da dosya da gizli referans bileşenine (.sv-ref-tasiyici, gr.Audio) yerel sunucuya dosya olarak
+#   yüklenir: Gradio'nun kendi yükleme yolu (127.0.0.1), aynı .upload olayı. Ses başka yere gitmez.
+# - Kaldır / yeniden kayıt gizli komut düğmeleriyle sunucuya iletilir (.sv-ref-komut-*).
+# - Hazır kartta dinleme (tek oynatıcı kuralına uyar: _TEK_OYNATICI_JS play()'i sarar), kütüphane
+#   penceresinde 20 sn üstü bölüm seçimi (sürükle, ok tuşları) ve Bölümü dinle; seçim gizli metin kutusuna
+#   "a-b" (ham kayıt saniyesi) yazılır.
+# - Mikrofon önizleme akışı kart görünmez olunca (başka sekme) kapanır, geri gelince yeniden açılır.
+# Metinler kaydedicinin data-* özniteliklerindedir (_ref_kaydedici_html). Her dil sayfasının açılış
+# betiğinde (_page_js) çalışır.
+_REF_JS = r"""
     (() => {
-        const inMic = (el, sel) => !!(el && el.closest && el.closest('.sv-mic') && el.closest(sel));
-        const boxFor = (mic) => [...document.querySelectorAll('.sv-mic-status')]
-            .find((s) => mic.compareDocumentPosition(s) & 4) || null;
-        let cur = null, asked = false, t0 = 0, timer = 0, waitTimer = 0;
-        // Saniye, sunucunun "Süre: 10.8 sn" iletisiyle aynı biçimde (nokta, tek ondalık, Latin rakam).
-        const fmt = (s) => s.toFixed(1);
-        function say(key, b) {
-            b = b || (cur && cur.box);
-            if (!b) return;
-            b.querySelector('.sv-mic-msg').textContent = key ? (b.dataset[key] || b.dataset.error) : '';
-            b.classList.toggle('has-msg', !!key);
+        if (window.__svRef) return;
+        window.__svRef = true;
+        const N_CANLI = 100;
+        const S = {
+            durum: 'bos', akis: null, ctx: null, kaynakDugum: null, analiz: null, isleyici: null, kayitta: false,
+            parcalar: [], ornek: 0, sr: 48000, canli: new Array(N_CANLI).fill(0), cihazlar: [], cihaz: '',
+            etkin: '', istek: 0, bekle: 0, url: null, au: null, raf: 0, seviyeRaf: 0, bolumSon: null,
+            yukleme: 0, yuklemeZaman: 0, eskiBelirtec: '', yoksay: new Set(), aralik: null, gizliZaman: 0, uyudu: false,
+            menuEtkin: -1,
+        };
+        try { S.cihaz = localStorage.getItem('sv-mikrofon') || ''; } catch (e) { /* yok */ }
+        const kok = () => document.getElementById('sv-ref');
+        const kayitci = () => document.querySelector('#sv-ref .sv-ref-kayitci');
+        const icinde = (sel) => { const k = kok(); return k ? k.querySelector(sel) : null; };
+        const uyu = (ms) => new Promise((r) => setTimeout(r, ms));
+        const sn = (x) => (Math.round(x * 10) / 10).toFixed(1);
+        const dk = (x) => { const t = Math.max(0, Math.round(x)); return Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0'); };
+        function metin(anahtar, yer) {
+            const k = kayitci();
+            let s = (k && k.dataset[anahtar]) || '';
+            Object.keys(yer || {}).forEach((a) => { s = s.split('{' + a + '}').join(yer[a]); });
+            return s;
         }
-        function rule(b, sec) {
-            let steps = [[8, 'short', 'short'], [20.05, 'ok', 'ok'], [1e9, 'long', 'long']];
-            try { if (b.dataset.steps) steps = JSON.parse(b.dataset.steps); } catch (e) { /* varsayılan */ }
-            return steps.find((s) => sec < s[0]) || steps[steps.length - 1];
+        function durumYaz(d) {
+            S.durum = d;
+            const k = kok();
+            if (k) k.dataset.durum = d;
+            if (d !== 'mikrofon') menuKapat();
         }
-        function show(sec, live) {
-            const b = cur && cur.box;
-            if (!b) return;
-            const m = b.querySelector('.sv-mic-meter');
-            m.hidden = sec === null;
-            if (sec === null) return;
-            const [, key, tone] = rule(b, sec);
-            m.dataset.state = key;
-            m.dataset.tone = tone;
-            m.classList.toggle('is-live', !!live);
-            const scale = parseFloat(b.dataset.scale) || 25;
-            m.querySelector('.sv-mic-bar i').style.width = (Math.min(sec / scale, 1) * 100).toFixed(1) + '%';
-            m.querySelector('.sv-mic-time').textContent = (b.dataset[key] || '{sn}').replace('{sn}', fmt(sec));
+        function ileti(anahtar) {
+            const e = icinde('.sv-ref-ileti');
+            if (!e) return;
+            const s = anahtar ? (metin(anahtar) || metin('error')) : '';
+            e.textContent = s;
+            e.hidden = !s;
         }
-        function finish() {
-            if (!timer) return;
-            clearInterval(timer);
-            timer = 0;
-            show((performance.now() - t0) / 1000, false);
-        }
-        function deniedKey() {
+        function izinYok() {
             if (!window.pywebview) return 'deniedBrowser';
             return /Mac/i.test(navigator.platform || navigator.userAgent) ? 'deniedMac' : 'deniedWin';
         }
-        function reason(e) {
+        function neden(e) {
             const n = (e && e.name) || '';
-            if (['NotAllowedError', 'SecurityError', 'PermissionDeniedError'].includes(n)) return deniedKey();
+            if (['NotAllowedError', 'SecurityError', 'PermissionDeniedError'].includes(n)) return izinYok();
             if (['NotFoundError', 'DevicesNotFoundError', 'OverconstrainedError'].includes(n)) return 'nodevice';
             if (['NotReadableError', 'TrackStartError', 'AbortError'].includes(n)) return 'busy';
             return 'error';
         }
-        const md = navigator.mediaDevices;
-        if (md && md.getUserMedia && !md.__svMic) {
-            const orig = md.getUserMedia.bind(md);
-            md.__svMic = true;
-            md.getUserMedia = async function (constraints) {
-                const mine = asked;
-                asked = false;
-                if (mine) {
-                    say('');
-                    clearTimeout(waitTimer);
-                    waitTimer = setTimeout(() => say('wait'), 1500);
-                }
-                try {
-                    const stream = await orig(constraints);
-                    if (mine) {
-                        clearTimeout(waitTimer);
-                        say('');
-                        clearInterval(timer);
-                        t0 = performance.now();
-                        show(0, true);
-                        timer = setInterval(() => show((performance.now() - t0) / 1000, true), 100);
-                        stream.getTracks().forEach((track) => {
-                            const stop = track.stop.bind(track);
-                            track.stop = () => { finish(); stop(); };
-                        });
-                    }
-                    return stream;
-                } catch (e) {
-                    if (mine) {
-                        clearTimeout(waitTimer);
-                        show(null);
-                        say(reason(e));
-                    }
-                    throw e;
-                }
-            };
+        // Kayıt sürerken süre iletisi: [üst sınır sn, anahtar, ton] listesinden saniyenin düştüğü satır.
+        const kuralSec = (kural, s) => kural.find((k) => s < k[0]) || kural[kural.length - 1];
+        function komut(ad) {
+            const b = document.querySelector('#sv-ref .sv-ref-komut-' + ad);
+            const btn = b && (b.tagName === 'BUTTON' ? b : b.querySelector('button'));
+            if (btn) btn.click();
         }
-        document.addEventListener('click', (ev) => {
-            if (inMic(ev.target, '.record-button')) {
-                const mic = ev.target.closest('.sv-mic');
-                if (!timer && (!cur || cur.mic !== mic)) {
-                    if (cur && cur.box) { show(null); say(''); }  // önceki alanın göstergesi kapanır
-                    cur = {mic, box: boxFor(mic), shown: false};
+        const kart = () => {
+            const c = icinde('.sv-ref-hazir');
+            return c && !S.yoksay.has(c.dataset.belirtec) ? c : null;
+        };
+
+        // --- Mikrofon: izin, cihazlar, seviye ---------------------------------------------------
+        function ctxHazirla() {
+            if (!S.ctx) {
+                const C = window.AudioContext || window.webkitAudioContext;
+                if (!C) return null;
+                S.ctx = new C();
+            }
+            if (S.ctx.state === 'suspended') S.ctx.resume().catch(() => {});
+            return S.ctx;
+        }
+        function akisKapat() {
+            cancelAnimationFrame(S.seviyeRaf);
+            S.seviyeRaf = 0;
+            try { if (S.kaynakDugum) S.kaynakDugum.disconnect(); } catch (e) { /* yok */ }
+            S.kaynakDugum = null;
+            S.analiz = null;
+            if (S.akis) S.akis.getTracks().forEach((t) => t.stop());
+            S.akis = null;
+            document.querySelectorAll('#sv-ref .sv-ref-seviye i').forEach((i) => i.classList.remove('acik'));
+        }
+        function gum(id) {
+            return navigator.mediaDevices.getUserMedia({ audio: id ? { deviceId: { exact: id } } : true });
+        }
+        async function akisAc() {
+            akisKapat();
+            const istek = ++S.istek;
+            clearTimeout(S.bekle);
+            S.bekle = setTimeout(() => { if (istek === S.istek) ileti('wait'); }, 1500);
+            let akis = null, hata = null;
+            try {
+                akis = await gum(S.cihaz);
+            } catch (e) {
+                hata = e;
+                if (S.cihaz && ['OverconstrainedError', 'NotFoundError'].includes(e && e.name)) {
+                    S.cihaz = '';
+                    try { akis = await gum(''); hata = null; } catch (e2) { hata = e2; }
                 }
-                if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) say('unsupported');
-                else asked = true;
-            } else if (inMic(ev.target, '.stop-button, .stop-button-paused')) {
-                finish();
+            }
+            clearTimeout(S.bekle);
+            if (istek !== S.istek || !['mikrofon', 'kayit'].includes(S.durum)) {
+                if (akis) akis.getTracks().forEach((t) => t.stop());
+                return false;
+            }
+            if (!akis) { ileti(neden(hata)); return false; }
+            ileti('');
+            S.akis = akis;
+            const iz = akis.getAudioTracks()[0];
+            const ayar = (iz && iz.getSettings) ? iz.getSettings() : {};
+            S.etkin = S.cihaz || ayar.deviceId || '';
+            S.etkinAd = (iz && iz.label) || '';
+            const ctx = ctxHazirla();
+            if (ctx) {
+                S.kaynakDugum = ctx.createMediaStreamSource(akis);
+                S.analiz = ctx.createAnalyser();
+                S.analiz.fftSize = 1024;
+                S.kaynakDugum.connect(S.analiz);
+                seviyeCiz();
+            }
+            await listele();
+            return true;
+        }
+        async function listele() {
+            let liste = [];
+            try {
+                liste = (await navigator.mediaDevices.enumerateDevices())
+                    .filter((d) => d.kind === 'audioinput' && d.deviceId !== 'communications');
+            } catch (e) { /* yok */ }
+            S.cihazlar = liste.map((d, i) => ({
+                id: d.deviceId || '',
+                ad: d.label || (i === 0 || d.deviceId === 'default' ? metin('varsayilan') : metin('numarali', { n: i + 1 })),
+            }));
+            if (!S.cihazlar.length) S.cihazlar = [{ id: '', ad: S.etkinAd || metin('varsayilan') }];
+            if (!S.cihazlar.some((c) => c.id === S.etkin)) {
+                const v = S.cihazlar.find((c) => c.id === 'default') || S.cihazlar[0];
+                S.etkin = v.id;
+            }
+            seciciCiz();
+        }
+        function etkinAd() {
+            const c = S.cihazlar.find((x) => x.id === S.etkin);
+            return (c && c.ad) || S.etkinAd || metin('varsayilan');
+        }
+        function seciciCiz() {
+            const ad = etkinAd();
+            const a = icinde('.sv-ref-secici-kutu .sv-ref-ad');
+            if (a) a.textContent = ad;
+            const b = icinde('.sv-ref-cihaz .sv-ref-ad');
+            if (b) b.textContent = ad;
+            const m = icinde('.sv-ref-menu');
+            if (!m) return;
+            m.textContent = '';
+            const tik = '<svg class="sv-ic sv-ref-tik" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" ' +
+                'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+            const mik = '<svg class="sv-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" ' +
+                'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/>' +
+                '<path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>';
+            S.cihazlar.forEach((c, i) => {
+                const li = document.createElement('li');
+                li.setAttribute('role', 'option');
+                li.id = 'sv-ref-cihaz-' + i;
+                li.dataset.i = String(i);
+                li.setAttribute('aria-selected', c.id === S.etkin ? 'true' : 'false');
+                li.innerHTML = mik + '<span class="sv-ref-ad"></span>' + tik;
+                li.querySelector('.sv-ref-ad').textContent = c.ad;
+                m.append(li);
+            });
+        }
+        function seviyeCiz() {
+            cancelAnimationFrame(S.seviyeRaf);
+            const buf = new Float32Array(1024);
+            const dongu = () => {
+                if (!S.analiz) return;
+                S.analiz.getFloatTimeDomainData(buf);
+                let t = 0;
+                for (let i = 0; i < buf.length; i++) t += buf[i] * buf[i];
+                const db = 20 * Math.log10(Math.sqrt(t / buf.length) + 1e-9);
+                const acik = Math.max(0, Math.min(14, Math.round((db + 60) / 50 * 14)));
+                document.querySelectorAll('#sv-ref .sv-ref-seviye i').forEach((e, i) => e.classList.toggle('acik', i < acik));
+                S.seviyeRaf = requestAnimationFrame(dongu);
+            };
+            S.seviyeRaf = requestAnimationFrame(dongu);
+        }
+        function menuAcik() { const m = icinde('.sv-ref-menu'); return !!(m && !m.hidden); }
+        function menuEtkinYaz(i) {
+            const m = icinde('.sv-ref-menu');
+            if (!m) return;
+            const ogeler = [...m.children];
+            if (!ogeler.length) return;
+            S.menuEtkin = (i + ogeler.length) % ogeler.length;
+            ogeler.forEach((o, j) => o.classList.toggle('etkin', j === S.menuEtkin));
+            const k = icinde('.sv-ref-secici-kutu');
+            if (k) k.setAttribute('aria-activedescendant', ogeler[S.menuEtkin].id);
+            ogeler[S.menuEtkin].scrollIntoView({ block: 'nearest' });
+        }
+        function menuAc() {
+            const m = icinde('.sv-ref-menu'), k = icinde('.sv-ref-secici-kutu');
+            if (!m || !k || k.disabled) return;
+            m.hidden = false;
+            k.setAttribute('aria-expanded', 'true');
+            menuEtkinYaz(Math.max(0, S.cihazlar.findIndex((c) => c.id === S.etkin)));
+        }
+        function menuKapat() {
+            const m = icinde('.sv-ref-menu'), k = icinde('.sv-ref-secici-kutu');
+            if (m) m.hidden = true;
+            if (k) { k.setAttribute('aria-expanded', 'false'); k.removeAttribute('aria-activedescendant'); }
+        }
+        function cihazSec(i) {
+            const c = S.cihazlar[i];
+            menuKapat();
+            if (!c) return;
+            S.cihaz = c.id;
+            S.etkin = c.id;
+            try { localStorage.setItem('sv-mikrofon', c.id); } catch (e) { /* yok */ }
+            seciciCiz();
+            akisAc();
+        }
+        async function mikrofonAc() {
+            sesDurdur();
+            ileti('');
+            durumYaz('mikrofon');
+            cetvelCiz(0);
+            if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { ileti('unsupported'); return; }
+            ctxHazirla();
+            await akisAc();
+        }
+
+        // --- Kayıt -------------------------------------------------------------------------------
+        function cetvelCiz(saniye) {
+            const olcek = parseFloat(metin('cetvel')) || 36;
+            const p = Math.min(saniye / olcek, 1) * 100;
+            const d = icinde('.sv-ref-dolu'), im = icinde('.sv-ref-imlec');
+            if (d) d.style.width = p.toFixed(2) + '%';
+            if (im) im.style.left = 'calc(' + p.toFixed(2) + '% - 1.5px)';
+        }
+        function kayitCiz() {
+            const s = S.ornek / S.sr;
+            const sayac = icinde('.sv-ref-sayac');
+            if (sayac) sayac.textContent = dk(Math.floor(s));
+            cetvelCiz(s);
+            let kural = [[1e9, 'ok', 'ok']];
+            try { kural = JSON.parse(metin('steps')); } catch (e) { /* varsayılan */ }
+            const r = kuralSec(kural, s);
+            const y = icinde('.sv-ref-sure-yazi');
+            if (y) { y.textContent = metin(r[1], { sn: sn(s) }); y.dataset.ton = r[2]; }
+            const svg = icinde('.sv-ref-canli-svg');
+            if (svg) {
+                const rects = svg.querySelectorAll('rect');
+                const dolu = Math.min(N_CANLI, Math.ceil(s / (parseFloat(metin('cetvel')) || 36) * N_CANLI));
+                rects.forEach((rc, i) => {
+                    const h = i < dolu ? Math.max(2, 40 * Math.min(1, Math.sqrt(S.canli[i] || 0))) : 2;
+                    rc.setAttribute('height', h.toFixed(1));
+                    rc.setAttribute('y', ((40 - h) / 2).toFixed(1));
+                    rc.classList.toggle('canli', i < dolu);
+                });
+            }
+        }
+        async function baslat() {
+            if (S.kayitta) return;
+            if (!S.akis && !(await akisAc())) return;
+            const ctx = ctxHazirla();
+            if (!ctx || !S.kaynakDugum) { ileti('unsupported'); return; }
+            if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) { /* yok */ } }
+            S.sr = ctx.sampleRate;
+            S.parcalar = [];
+            S.ornek = 0;
+            S.canli = new Array(N_CANLI).fill(0);
+            const enFazla = parseFloat(metin('enFazla')) || 60;
+            const olcek = parseFloat(metin('cetvel')) || 36;
+            const isl = ctx.createScriptProcessor(4096, 1, 1);
+            isl.onaudioprocess = (ev) => {
+                if (!S.kayitta) return;
+                const v = ev.inputBuffer.getChannelData(0);
+                S.parcalar.push(new Float32Array(v));
+                let tepe = 0;
+                for (let i = 0; i < v.length; i++) { const a = Math.abs(v[i]); if (a > tepe) tepe = a; }
+                const yuva = Math.floor((S.ornek / S.sr) / olcek * N_CANLI);
+                if (yuva < N_CANLI) S.canli[yuva] = Math.max(S.canli[yuva] || 0, tepe);
+                S.ornek += v.length;
+                kayitCiz();
+                if (S.ornek / S.sr >= enFazla) setTimeout(() => durdur(true), 0);
+            };
+            S.kaynakDugum.connect(isl);
+            isl.connect(ctx.destination);  // Chromium'da onaudioprocess için gerekli; çıkış sessizdir
+            S.isleyici = isl;
+            S.kayitta = true;
+            ileti('');
+            durumYaz('kayit');
+            kayitCiz();
+            const d = icinde('.sv-ref-yuvarlak.dur');
+            if (d) setTimeout(() => d.focus(), 30);
+        }
+        function wavBayt(parcalar, sr) {
+            const n = parcalar.reduce((a, p) => a + p.length, 0);
+            const buf = new ArrayBuffer(44 + n * 2);
+            const v = new DataView(buf);
+            const yaz = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+            yaz(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); yaz(8, 'WAVE'); yaz(12, 'fmt ');
+            v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+            v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); yaz(36, 'data');
+            v.setUint32(40, n * 2, true);
+            let o = 44;
+            parcalar.forEach((p) => {
+                for (let i = 0; i < p.length; i++, o += 2) {
+                    const x = Math.max(-1, Math.min(1, p[i]));
+                    v.setInt16(o, x < 0 ? x * 0x8000 : x * 0x7FFF, true);
+                }
+            });
+            return buf;
+        }
+        const wav = (parcalar, sr) => new Blob([wavBayt(parcalar, sr)], { type: 'audio/wav' });
+        function durdur(gonder) {
+            if (!S.kayitta) return;
+            S.kayitta = false;
+            try { if (S.kaynakDugum && S.isleyici) S.kaynakDugum.disconnect(S.isleyici); } catch (e) { /* yok */ }
+            try { if (S.isleyici) S.isleyici.disconnect(); } catch (e) { /* yok */ }
+            if (S.isleyici) S.isleyici.onaudioprocess = null;
+            S.isleyici = null;
+            const parcalar = S.parcalar;
+            S.parcalar = [];
+            if (!gonder) {
+                durumYaz('mikrofon');
+                cetvelCiz(0);
+                const b = icinde('.sv-ref-yuvarlak.bas');
+                if (b) setTimeout(() => b.focus(), 30);
+                return;
+            }
+            akisKapat();
+            const f = new File([wav(parcalar, S.sr)], 'sesver-mikrofon-kaydi.wav', { type: 'audio/wav' });
+            yukle(f);
+        }
+
+        // --- Yükleme (gizli referans bileşenine) ----------------------------------------------------
+        const tasiyiciGirdi = () => document.querySelector('#sv-ref .sv-ref-tasiyici input[type="file"]');
+        async function yukle(dosya) {
+            if (!/\.(wav|mp3|m4a)$/i.test(dosya.name || '')) { ileti('tur'); return; }
+            sesDurdur();
+            if (S.url) URL.revokeObjectURL(S.url);
+            S.url = URL.createObjectURL(dosya);
+            const c = icinde('.sv-ref-hazir');
+            S.eskiBelirtec = c ? c.dataset.belirtec : '';
+            if (S.eskiBelirtec) S.yoksay.add(S.eskiBelirtec);
+            ileti('');
+            durumYaz('hazirlaniyor');
+            const istek = ++S.yukleme;
+            S.yuklemeZaman = Date.now();
+            let girdi = tasiyiciGirdi();
+            if (!girdi) {
+                komut('bosalt');
+                for (let i = 0; i < 80 && !(girdi = tasiyiciGirdi()); i++) await uyu(100);
+            }
+            if (istek !== S.yukleme) return;
+            if (!girdi) { durumYaz('bos'); ileti('yuklenemedi'); return; }
+            const dt = new DataTransfer();
+            dt.items.add(dosya);
+            girdi.files = dt.files;
+            girdi.dispatchEvent(new Event('change', { bubbles: true }));
+            S.yuklemeZaman = Date.now();
+        }
+        function dosyaSec() {
+            const g = icinde('.sv-ref-dosya-girdi');
+            if (g) { g.value = ''; g.click(); }
+        }
+
+        // --- Oynatıcı ------------------------------------------------------------------------------
+        function ses() {
+            if (!S.au) {
+                S.au = new Audio();
+                S.au.preload = 'auto';
+                ['play', 'pause', 'ended', 'timeupdate', 'loadedmetadata', 'error'].forEach((e) => S.au.addEventListener(e, oynaticiCiz));
+                S.au.addEventListener('play', dongu);
+            }
+            return S.au;
+        }
+        function kaynakAdresi() {
+            if (S.url) return S.url;
+            const a = document.querySelector('#sv-ref .sv-ref-tasiyici a[href*="/gradio_api/file="]');
+            return a ? a.href : '';
+        }
+        function sesDurdur() {
+            if (S.au && !S.au.paused) S.au.pause();
+            S.bolumSon = null;
+        }
+        function hazirla(au) {
+            const u = kaynakAdresi();
+            if (!u) return false;
+            if (au.dataset.kaynak !== u) { au.src = u; au.dataset.kaynak = u; }
+            return true;
+        }
+        function oynat() {
+            const au = ses();
+            if (!au.paused && S.bolumSon === null) { au.pause(); return; }
+            if (!hazirla(au)) return;
+            S.bolumSon = null;
+            if (au.ended) au.currentTime = 0;
+            au.play().catch(() => {});
+        }
+        function bolumDinle() {
+            const au = ses();
+            if (!au.paused && S.bolumSon !== null) { au.pause(); S.bolumSon = null; oynaticiCiz(); return; }
+            if (!hazirla(au) || !S.aralik) return;
+            const bas = () => { au.currentTime = S.aralik.a; S.bolumSon = S.aralik.b; au.play().catch(() => {}); };
+            if (au.readyState >= 1) bas(); else au.addEventListener('loadedmetadata', bas, { once: true });
+            S.bolumSon = S.aralik.b;
+        }
+        function sure() {
+            const c = kart();
+            const d = S.au && isFinite(S.au.duration) && S.au.duration > 0 ? S.au.duration : 0;
+            return d || (c ? parseFloat(c.dataset.sure) : 0) || 0;
+        }
+        function dongu() {
+            cancelAnimationFrame(S.raf);
+            const adim = () => {
+                if (!S.au || S.au.paused) return;
+                if (S.bolumSon !== null && S.au.currentTime >= S.bolumSon) { S.au.pause(); S.bolumSon = null; }
+                oynaticiCiz();
+                S.raf = requestAnimationFrame(adim);
+            };
+            S.raf = requestAnimationFrame(adim);
+        }
+        function oynaticiCiz() {
+            const c = kart();
+            const au = S.au;
+            const calan = !!(au && !au.paused);
+            const t = au ? au.currentTime || 0 : 0;
+            const toplam = sure();
+            if (c) {
+                const b = c.querySelector('.sv-ref-oynat');
+                const tam = calan && S.bolumSon === null;
+                if (b) {
+                    b.setAttribute('aria-pressed', tam ? 'true' : 'false');
+                    b.setAttribute('aria-label', metin(tam ? 'duraklat' : 'dinle'));
+                }
+                const oran = toplam ? Math.min(1, t / toplam) : 0;
+                const rects = c.querySelectorAll('.sv-ref-dalga rect');
+                rects.forEach((r, i) => r.classList.toggle('ilerle', (i + 0.5) / rects.length <= oran && (calan || t > 0)));
+                const z = c.querySelector('.sv-ref-zaman');
+                if (z) z.textContent = dk(t) + ' / ' + dk(toplam);
+            }
+            const m = document.querySelector('.sv-ref-aralik-kap [data-eylem="bolum-dinle"]');
+            if (m) m.setAttribute('aria-pressed', calan && S.bolumSon !== null ? 'true' : 'false');
+        }
+        function atla(ev, el) {
+            const au = ses();
+            if (!hazirla(au)) return;
+            const r = el.getBoundingClientRect();
+            const oran = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+            const git = () => { au.currentTime = oran * sure(); oynaticiCiz(); };
+            if (au.readyState >= 1) git(); else au.addEventListener('loadedmetadata', git, { once: true });
+        }
+
+        // --- Bölüm seçici (kütüphane penceresi, 20 sn üstü) ------------------------------------------
+        const aralikKap = () => document.querySelector('.sv-ref-aralik-kap');
+        function aralikSinir(k) {
+            return { toplam: parseFloat(k.dataset.sure) || 1, lo: parseFloat(k.dataset.bas) || 0,
+                hi: parseFloat(k.dataset.son) || 0, enAz: parseFloat(k.dataset.enAz) || 8, enCok: parseFloat(k.dataset.enFazla) || 20 };
+        }
+        function aralikCiz(k) {
+            if (!k || !S.aralik) return;
+            const { toplam } = aralikSinir(k);
+            const { a, b } = S.aralik;
+            const p = k.querySelector('[data-tutamak="pencere"]');
+            if (p) { p.style.left = (a / toplam * 100).toFixed(3) + '%'; p.style.width = ((b - a) / toplam * 100).toFixed(3) + '%'; }
+            const rects = k.querySelectorAll('.sv-ref-aralik rect');
+            rects.forEach((r, i) => { const x = (i + 0.5) / rects.length * toplam; r.classList.toggle('disari', x < a || x > b); });
+            const e = k.querySelector('.sv-ref-aralik-etiket');
+            if (e) {
+                e.textContent = (k.dataset.etiket || '').split('{a}').join(sn(a)).split('{b}').join(sn(b));
+                e.style.left = (((a + b) / 2) / toplam * 100).toFixed(3) + '%';
+            }
+            const d = k.querySelector('.sv-ref-bolum-deger');
+            if (d) d.textContent = (k.dataset.deger || '').split('{a}').join(sn(a)).split('{b}').join(sn(b)).split('{uzunluk}').join(sn(b - a));
+            k.querySelectorAll('.sv-ref-tutamak').forEach((h) => {
+                const bas = h.dataset.tutamak === 'bas';
+                h.setAttribute('aria-valuemin', sn(aralikSinir(k).lo));
+                h.setAttribute('aria-valuemax', sn(aralikSinir(k).hi));
+                h.setAttribute('aria-valuenow', sn(bas ? a : b));
+                h.setAttribute('aria-valuetext', sn(bas ? a : b));
+            });
+        }
+        function aralikYaz() {
+            const g = document.querySelector('.sv-ref-aralik-girdi textarea, .sv-ref-aralik-girdi input');
+            if (!g || !S.aralik) return;
+            const v = S.aralik.a.toFixed(1) + '-' + S.aralik.b.toFixed(1);
+            if (g.value === v) return;
+            g.value = v;
+            g.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        function aralikKur() {
+            const k = aralikKap();
+            if (!k) return;
+            if (k.dataset.kuruldu === k.dataset.belirtec) return;
+            k.dataset.kuruldu = k.dataset.belirtec;
+            if (!S.aralik || S.aralik.belirtec !== k.dataset.belirtec) {
+                const [a, b] = (k.dataset.ilk || '0-0').split('-').map(parseFloat);
+                S.aralik = { a, b, belirtec: k.dataset.belirtec };
+            }
+            aralikCiz(k);
+            aralikYaz();
+        }
+        const yuvarla = (x) => Math.round(x * 10) / 10;
+        // Bölüm sınırı (saf işlev): baş/son tutamağı ya da bütün pencere x saniyeye; [lo, hi] içinde, enAz–enCok sn.
+        function aralikSinirla(tur, x, aralik, sinir, bas0) {
+            const { lo, hi, enAz, enCok } = sinir;
+            let { a, b } = aralik;
+            if (tur === 'bas') a = Math.min(Math.max(x, lo, b - enCok), b - enAz);
+            else if (tur === 'son') b = Math.max(Math.min(x, hi, a + enCok), a + enAz);
+            else {
+                const uz = bas0.b - bas0.a;
+                a = Math.min(Math.max(bas0.a + x, lo), hi - uz);
+                b = a + uz;
+            }
+            a = yuvarla(a); b = yuvarla(b);
+            if (b - a > enCok) b = yuvarla(a + enCok);
+            if (b - a < enAz) b = yuvarla(a + enAz);
+            return { a, b };
+        }
+        function aralikTasi(tur, x, k, bas0) {
+            const { a, b } = aralikSinirla(tur, x, S.aralik, aralikSinir(k), bas0);
+            S.aralik = { a, b, belirtec: S.aralik.belirtec };
+            aralikCiz(k);
+        }
+        let surukle = null;
+        document.addEventListener('pointerdown', (ev) => {
+            const h = ev.target.closest && ev.target.closest('.sv-ref-aralik [data-tutamak]');
+            if (!h || !S.aralik) return;
+            const k = h.closest('.sv-ref-aralik-kap'), alan = k.querySelector('.sv-ref-aralik');
+            const r = alan.getBoundingClientRect();
+            surukle = { tur: h.dataset.tutamak, k, r, x0: ev.clientX, bas0: { a: S.aralik.a, b: S.aralik.b }, id: ev.pointerId };
+            try { h.setPointerCapture(ev.pointerId); } catch (e) { /* yok */ }
+            if (h.classList.contains('sv-ref-tutamak')) h.focus();  // ok tuşlarıyla ince ayar için
+            ev.preventDefault();
+            ev.stopPropagation();
+        }, true);
+        document.addEventListener('pointermove', (ev) => {
+            if (!surukle || ev.pointerId !== surukle.id) return;
+            const { toplam } = aralikSinir(surukle.k);
+            if (surukle.tur === 'pencere') aralikTasi('pencere', (ev.clientX - surukle.x0) / surukle.r.width * toplam, surukle.k, surukle.bas0);
+            else aralikTasi(surukle.tur, (ev.clientX - surukle.r.left) / surukle.r.width * toplam, surukle.k);
+        }, true);
+        const birak = (ev) => { if (surukle && ev.pointerId === surukle.id) { surukle = null; aralikYaz(); } };
+        document.addEventListener('pointerup', birak, true);
+        document.addEventListener('pointercancel', birak, true);
+
+        // --- Olaylar -------------------------------------------------------------------------------
+        document.addEventListener('click', (ev) => {
+            const el = ev.target.closest && ev.target.closest('[data-eylem]');
+            const kapsam = el && el.closest('#sv-ref, .sv-ref-aralik-kap');
+            if (menuAcik() && !(ev.target.closest && ev.target.closest('.sv-ref-secici'))) menuKapat();
+            if (!el || !kapsam) {
+                const li = ev.target.closest && ev.target.closest('.sv-ref-menu li');
+                if (li) cihazSec(parseInt(li.dataset.i, 10));
+                return;
+            }
+            const e = el.dataset.eylem;
+            if (e === 'dosya') {
+                if (S.durum === 'mikrofon') { S.istek++; akisKapat(); durumYaz('bos'); }
+                dosyaSec();
+            } else if (e === 'mikrofon') mikrofonAc();
+            else if (e === 'menu') { if (menuAcik()) menuKapat(); else menuAc(); }
+            else if (e === 'baslat') baslat();
+            else if (e === 'durdur') durdur(true);
+            else if (e === 'vazgec') durdur(false);
+            else if (e === 'oynat') oynat();
+            else if (e === 'atla') atla(ev, el);
+            else if (e === 'bolum-dinle') bolumDinle();
+            else if (e === 'kaldir' || e === 'yeniden') {
+                const c = kart();
+                const mik = c && c.dataset.kaynak === 'mik';
+                if (e === 'yeniden' && !mik) { dosyaSec(); return; }
+                sesDurdur();
+                if (c) S.yoksay.add(c.dataset.belirtec);
+                if (S.url) { URL.revokeObjectURL(S.url); S.url = null; }
+                komut(e === 'kaldir' ? 'temizle' : 'bosalt');
+                if (e === 'kaldir') { durumYaz('bos'); const k = icinde('[data-eylem="mikrofon"]'); if (k) k.focus(); }
+                else mikrofonAc();
+            }
+        });
+        document.addEventListener('change', (ev) => {
+            const g = ev.target;
+            if (!(g && g.classList && g.classList.contains('sv-ref-dosya-girdi'))) return;
+            const f = g.files && g.files[0];
+            if (f) yukle(f);
+        });
+        document.addEventListener('keydown', (ev) => {
+            const h = ev.target.closest && ev.target.closest('.sv-ref-tutamak');
+            if (h && S.aralik) {
+                const k = h.closest('.sv-ref-aralik-kap');
+                const adim = ev.shiftKey ? 1 : 0.1;
+                const tur = h.dataset.tutamak;
+                const simdi = tur === 'bas' ? S.aralik.a : S.aralik.b;
+                const { lo, hi } = aralikSinir(k);
+                let x = null;
+                if (ev.key === 'ArrowLeft' || ev.key === 'ArrowDown') x = simdi - adim;
+                else if (ev.key === 'ArrowRight' || ev.key === 'ArrowUp') x = simdi + adim;
+                else if (ev.key === 'Home') x = tur === 'bas' ? lo : -1e9;
+                else if (ev.key === 'End') x = tur === 'son' ? hi : 1e9;
+                if (x !== null) { ev.preventDefault(); aralikTasi(tur, x, k); aralikYaz(); }
+                return;
+            }
+            const kutu = ev.target.closest && ev.target.closest('.sv-ref-secici-kutu');
+            if (!kutu) return;
+            if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+                ev.preventDefault();
+                if (!menuAcik()) menuAc(); else menuEtkinYaz(S.menuEtkin + (ev.key === 'ArrowDown' ? 1 : -1));
+            } else if ((ev.key === 'Enter' || ev.key === ' ') && menuAcik()) {
+                ev.preventDefault();
+                cihazSec(S.menuEtkin);
+            } else if (ev.key === 'Escape' && menuAcik()) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                menuKapat();
             }
         }, true);
-        // Kayıt silinince, kaynak değişince ya da dosya yüklenince kaydedici boş hâline döner: eski süre
-        // kalmasın. Durdur'dan hemen sonra kayıt işlenirken kaydedici kısa bir an boş görünebilir; bu
-        // yüzden yalnız oynatıcı bir kez göründükten (shown) sonra boşa dönüş sayılır.
-        setInterval(() => {
-            if (!cur || !cur.box) return;
-            if (timer) { cur.shown = false; return; }
-            const empty = !!cur.mic.querySelector('.record-button');
-            if (!empty) cur.shown = true;
-            else if (cur.shown) { cur.shown = false; show(null); }
-        }, 400);
+        const surukleUygun = () => ['bos', 'mikrofon', 'hazir'].includes(S.durum) && !S.kayitta;
+        document.addEventListener('dragover', (ev) => {
+            const k = kok();
+            if (!k || !k.contains(ev.target) || !surukleUygun()) return;
+            ev.preventDefault();
+            k.classList.add('sv-ref-surukle');
+        });
+        document.addEventListener('dragleave', (ev) => {
+            const k = kok();
+            if (k && (!ev.relatedTarget || !k.contains(ev.relatedTarget))) k.classList.remove('sv-ref-surukle');
+        });
+        document.addEventListener('drop', (ev) => {
+            const k = kok();
+            if (!k || !k.contains(ev.target)) return;
+            ev.preventDefault();
+            k.classList.remove('sv-ref-surukle');
+            if (!surukleUygun()) return;
+            const f = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+            if (!f) return;
+            if (S.durum === 'mikrofon') { S.istek++; akisKapat(); }
+            yukle(f);
+        });
+
+        // --- Gözcü: sunucu kartı geldi / gitti, görünürlük ---------------------------------------
+        function tara() {
+            const k = kok();
+            if (!k) return;
+            if (!k.dataset.durum) k.dataset.durum = S.durum;
+            const c = kart();
+            if (c && !S.kayitta && S.durum !== 'hazir' && S.durum !== 'mikrofon') {
+                S.yoksay.delete(S.eskiBelirtec);
+                durumYaz('hazir');
+                oynaticiCiz();
+            } else if (!c && S.durum === 'hazir') {
+                durumYaz('bos');
+            }
+            if (S.durum === 'hazirlaniyor' && Date.now() - S.yuklemeZaman > 60000) { durumYaz('bos'); ileti('yuklenemedi'); }
+            aralikKur();
+            // Kart görünmüyorsa (başka sekme) mikrofon önizlemesi kapanır; geri gelince yeniden açılır.
+            const gorunur = !!k.offsetParent;
+            if (!gorunur && S.akis && !S.kayitta) {
+                if (!S.gizliZaman) S.gizliZaman = Date.now();
+                else if (Date.now() - S.gizliZaman > 1000) { akisKapat(); S.uyudu = true; }
+            } else if (gorunur) {
+                S.gizliZaman = 0;
+                if (S.uyudu && S.durum === 'mikrofon') { S.uyudu = false; akisAc(); }
+            }
+        }
+        setInterval(tara, 250);
+        tara();
+        // Saf yardımcılar (testler node ile çağırır: tests/test_mikrofon_kaydi.py).
+        window.__svRefAraclar = { neden, kuralSec, wavBayt, aralikSinirla, sn, dk };
     })();
 """
+# Bu sesle seslendir (kütüphane penceresi): Ses Kütüphanesi açılınca seçili kart görünür, metin kutusuna geçilir.
+_SESLENDIR_JS = """() => {
+    setTimeout(() => {
+        const c = document.querySelector('.sv-vcard.is-selected');
+        if (c) c.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        const m = document.querySelector('.sv-lang-hint textarea');
+        if (m && m.offsetParent) setTimeout(() => m.focus({ preventScroll: true }), 400);
+    }, 250);
+}"""
 # Tek oynatıcı (1.4.3): bir ses çalmaya başlayınca sayfada çalan öteki ses duraklar (adaylar, üretilen ve
 # efektli ses, örnekler, klon, Hızlı Mod, kuyruk). Gradio'nun dalga oynatıcısı <audio> öğesini sayfaya
 # eklemeden kullanır; onun "play" olayı belgeye ulaşmaz. Bu yüzden play() sarılır; sayfadaki öğeler için
@@ -2640,13 +3549,22 @@ _MODAL_JS = """
     (() => {
         if (window.__svModal) return;
         window.__svModal = true;
-        let acik = null, onceki = null;
+        let acik = null, onceki = null, sonOdak = null;
         const odak = (m) => [...m.querySelectorAll('button, [href], input, textarea, select, [tabindex]')]
             .filter((e) => !e.disabled && e.tabIndex >= 0 && e.getClientRects().length);
         const vazgec = (m) => m.querySelector('.sv-modal-cancel button, button.sv-modal-cancel, .sv-modal-cancel');
+        // İlk odak: formda ilk alan / sonuç hâlinde ana düğme (.sv-modal-ilk), yoksa güvenli düğme (Vazgeç).
+        const ilkOdak = (m) => [...m.querySelectorAll('.sv-modal-ilk input, .sv-modal-ilk textarea, button.sv-modal-ilk, .sv-modal-ilk button')]
+            .find((e) => !e.disabled && e.getClientRects().length) || vazgec(m) || odak(m)[0];
         function tara() {
             const m = [...document.querySelectorAll('.sv-modal')].find((e) => e.getClientRects().length);
-            if (m && m !== acik) {
+            if (m && m === acik && sonOdak && (!sonOdak.isConnected || !sonOdak.getClientRects().length)
+                && !m.contains(document.activeElement)) {
+                // Odaktaki öğe pencereden kalktı (ör. form → "eklendi" hâli); odak kaybolmasın.
+                sonOdak = null;
+                const ilk = ilkOdak(m);
+                if (ilk) ilk.focus();
+            } else if (m && m !== acik) {
                 acik = m;
                 onceki = document.activeElement;
                 m.setAttribute('role', 'dialog');
@@ -2657,7 +3575,7 @@ _MODAL_JS = """
                     m.setAttribute('aria-labelledby', metin.id);
                 }
                 document.documentElement.classList.add('sv-modal-open');
-                setTimeout(() => { const ilk = vazgec(m) || odak(m)[0]; if (ilk) ilk.focus(); }, 40);
+                setTimeout(() => { const ilk = ilkOdak(m); if (ilk) ilk.focus(); }, 40);
             } else if (!m && acik) {
                 acik = null;
                 document.documentElement.classList.remove('sv-modal-open');
@@ -2683,6 +3601,7 @@ _MODAL_JS = """
             else if (!ev.shiftKey && (i === -1 || i === f.length - 1)) { ev.preventDefault(); f[0].focus(); }
         }, true);
         document.addEventListener('focusin', (ev) => {
+            if (acik && acik.contains(ev.target)) sonOdak = ev.target;
             if (!acik || acik.contains(ev.target) || ev.target.closest('.toast-wrap, [data-testid="toast-body"]')) return;
             const f = odak(acik);
             if (f.length) f[0].focus();
@@ -2739,8 +3658,7 @@ _JS = """() => {
     }
     new MutationObserver(sweep).observe(document.body, { childList: true, subtree: true, characterData: true });
     setInterval(sweep, 150);
-%s
-}""" % (json.dumps(_HAM_ILERLEME), _MIC_JS)
+}""" % json.dumps(_HAM_ILERLEME)
 
 
 def _frame_bar(chips):
@@ -2847,7 +3765,8 @@ def _cards_html(items, current):
         parts.append(f'<div class="sv-group-title">{title}<span>{len(group)}</span></div>')
         if not group:
             parts.append('<p class="sv-empty">' + t("Henüz kayıtlı sesiniz yok. “Ses Oluştur” sekmesinden "
-                                                    "seçimlerle tarif edin ya da kendi kaydınızı yükleyin.") + "</p>")
+                                                    "seçimlerle tarif edin ya da “Ses Klonlama”da kendi kaydınızı "
+                                                    "kütüphaneye ekleyin.") + "</p>")
             continue
         parts.append('<div class="sv-vgrid">' + "".join(_card_html(v, v["id"] == current) for v in group) + "</div>")
     return '<div class="sv-cards-in">' + "".join(parts) + "</div>"
@@ -3368,79 +4287,6 @@ def _design_subtab(lib, tabs):
     return rebuild_args
 
 
-def _upload_subtab(lib, tabs):
-    """Ses Oluştur → Dosya yükle (çözme, kırpma, kontroller, Whisper, izin)."""
-    with gr.Row(equal_height=False, elem_classes=["sv-grid"]):
-        with gr.Column(scale=7, min_width=340, elem_classes=["sv-frame"]):
-            _frame_bar([f"{_svg(_IC_MIC)}{t('Kendi kaydınız')}", "WAV · MP3 · M4A"])
-            with gr.Column(elem_classes=["sv-panel"]):
-                _head(None, t("Kaydı yükleyin"),
-                      t("8–20 saniyelik, tek kişinin konuştuğu temiz bir kayıt. Dosya mono, 16-bit WAV'a çevrilir; "
-                        "baştaki ve sondaki sessizlik kırpılır."), step="1")
-                u_file = gr.File(label=t("Ses dosyası (WAV, MP3, M4A)"), file_types=[".wav", ".mp3", ".m4a"],
-                                 type="filepath", elem_classes=["sv-upload", "sv-file"])
-                _html(_mic_intro_html())
-                # Yalnız mikrofon; Gradio kaydı tarayıcıda WAV'a çevirip yükler (format=None: sunucuda ikinci
-                # dönüştürme yok, ffmpeg gerekmez). Kırpma araçları kapalı: aralık seçimi aşağıdaki aynı
-                # kaydırıcılarla yapılır. Paylaş/indir düğmesi yok: kayıt yalnız bu bilgisayarda.
-                u_mic = gr.Audio(sources=["microphone"], type="filepath", label=t("Mikrofon kaydı"),
-                                 editable=False, buttons=[], waveform_options=gr.WaveformOptions(
-                                     waveform_color="#CFC6BD", waveform_progress_color="#F25C3B"),
-                                 elem_classes=["sv-audio", "sv-mic"])
-                _html(_mic_status_html())
-                u_info = gr.Markdown(t(audio_prep.CLEAN_NOTE), elem_classes=["sv-fine-md"])
-                with gr.Row(visible=False, elem_classes=["sv-sliders"]) as u_range:
-                    u_start = gr.Slider(0, 20, value=0, step=0.1, label=t("Başlangıç (sn)"), min_width=200)
-                    u_end = gr.Slider(0, 20, value=20, step=0.1, label=t("Bitiş (sn)"), min_width=200)
-                u_range_md = gr.Markdown("", elem_classes=["sv-fine-md"])
-                u_preview = gr.Audio(label=t("Hazırlanan kayıt (mono, 16-bit)"), type="filepath", interactive=False,
-                                     buttons=["download"], elem_classes=["sv-audio"])
-                _html('<div class="sv-divider"></div>')
-                _head(None, t("Kaydın metni"),
-                      t("Yerel Whisper ile çıkarılır; kayıtla birebir aynı olacak şekilde düzeltin. Boş bırakılamaz."),
-                      step="2")
-                with gr.Row(elem_classes=["sv-transcribe-row"]):
-                    u_text = gr.Textbox(label=t("Kaydın metni (gerekli)"), lines=3, scale=4,
-                                        placeholder=t("Kayıtta tam olarak ne söylendiği…"))
-                    u_transcribe = gr.Button(t("Otomatik yazıya dök"), scale=1, min_width=200,
-                                             elem_classes=["sv-btn", "sv-btn-soft"])
-                u_transcribe_md = gr.Markdown("", elem_classes=["sv-fine-md"])
-                _html('<div class="sv-divider"></div>')
-                _head(None, t("Kaydedin"), t("Kaydedilen ses yalnız bu bilgisayarda, Seslerim'de durur."), step="3")
-                u_name = gr.Textbox(label=t("Ses adı"), max_length=60)
-                u_desc = gr.Textbox(label=t("Kısa açıklama (isteğe bağlı)"), max_length=160)
-                u_cat = gr.Textbox(label=t("Kategori"), value=t("Kişisel"), max_length=40)
-                u_consent = gr.Checkbox(label=t("Bu ses bana ait ya da sahibinden açık izin aldım."), value=False,
-                                        elem_classes=["sv-consent"])
-                with gr.Row(elem_classes=["sv-actionbar"]):
-                    _html('<div class="sv-hint">' + t("<b>İzin kutucuğu zorunlu.</b><br>"
-                                                      "İşaretlenmeden kaydedilemez.") + "</div>")
-                    u_save = gr.Button(t("Kaydet"), variant="primary", interactive=False, scale=0, min_width=170,
-                                       elem_classes=["sv-btn", "sv-btn-primary"])
-                u_msg = gr.Markdown("", elem_classes=["sv-fine-md"])
-        with gr.Column(scale=5, min_width=300, elem_classes=["sv-side"]):
-            with gr.Column(elem_classes=["sv-card"]):
-                _html(_ethics())
-
-    u_full = gr.State(None)
-    u_prepared = gr.State(None)
-    analyze_outputs = [u_full, u_prepared, u_preview, u_info, u_range, u_start, u_end, u_text]
-    u_file.upload(file_analyze_ui, inputs=u_file, outputs=[*analyze_outputs, u_mic])
-    u_file.clear(lambda: upload_analyze_ui(None), outputs=analyze_outputs, queue=False)
-    # Mikrofon: kayıt durunca aynı hazırlık; kutu temizlenince (yeniden kayıt) hazırlanan kayıt da düşer.
-    u_mic.stop_recording(mic_analyze_ui, inputs=u_mic, outputs=[*analyze_outputs, u_file])
-    u_mic.clear(lambda: upload_analyze_ui(None), outputs=analyze_outputs, queue=False)
-    for slider in (u_start, u_end):
-        slider.release(upload_cut_ui, inputs=[u_full, u_start, u_end], outputs=[u_prepared, u_preview, u_range_md])
-    u_transcribe.click(upload_transcribe_ui, inputs=u_prepared, outputs=[u_text, u_transcribe_md],
-                       concurrency_limit=1, show_progress="full")
-    u_consent.change(lambda v: gr.update(interactive=bool(v)), inputs=u_consent, outputs=u_save, queue=False)
-    u_save.click(save_uploaded_and_clean_ui,
-                 inputs=[u_prepared, u_text, u_name, u_desc, u_cat, u_consent, u_full, u_file, u_mic],
-                 outputs=[lib.voices, lib.selected, tabs, u_msg, u_full, u_prepared, u_preview, u_file, u_mic]).then(
-        select_voice_ui, inputs=[lib.selected, lib.emotion, lib.text], outputs=lib.select_outputs)
-
-
 _GRADIO_LOCALES = {"zh": "zh-CN"}  # Gradio'nun kendi (yerleşik) metinleri için yerel ad
 
 
@@ -3464,6 +4310,7 @@ def _page_js(lang):
 {_MODAL_JS}
 {_GUNCELLE_JS}
 {_SEED_JS}
+{_REF_JS}
 }}"""
 
 
@@ -3573,12 +4420,10 @@ def _build_page(demo, lang):
             with gr.Tab(t("Ses Kütüphanesi"), id="lib"):
                 lib = _library_tab(demo)
 
+            # 1.4.5: Ses Oluştur yalnız tarifle ses yaratır; kendi kaydınız (eski Dosya yükle) Ses Klonlama'daki
+            # Referans ses kartından Ses Kütüphanesi'ne eklenir. Tek görünüm kaldığı için alt sekme yok.
             with gr.Tab(t("Ses Oluştur"), id="olustur"):
-                with gr.Tabs(elem_id="sv-subtabs", overflow_behavior="wrap"):
-                    with gr.Tab(t("Seçimlerle tarif et"), id="tarif"):
-                        rebuild_args = _design_subtab(lib, tabs)
-                    with gr.Tab(t("Dosya yükle"), id="yukle"):
-                        _upload_subtab(lib, tabs)
+                rebuild_args = _design_subtab(lib, tabs)
                 demo.load(**rebuild_args)
 
             with gr.Tab(t("Ses Klonlama"), id="klon"):
@@ -3641,45 +4486,47 @@ def build_app():
 
 
 def _clone_tab(lib, tabs):
-    """Ses Klonlama sekmesi (referans ses + isteğe bağlı metni + yeni metin; referansı kütüphaneye kaydetme)."""
+    """Ses Klonlama sekmesi (1.4.5): 1. Referans ses (tek kart: kaynak, kayıt, dinleme, kaydın metni,
+    Ses Kütüphanesi'ne ekle), 2. Yeni metin. Kütüphane bilgileri açılır pencerede istenir."""
     with gr.Row(equal_height=False, elem_classes=["sv-grid"]):
         with gr.Column(scale=7, min_width=340, elem_classes=["sv-frame"]):
             _html(
                 f'<div class="sv-frame-bar"><div class="sv-chips">'
                 f'<span class="sv-chip">{_svg(_IC_MIC)}{t("Ses klonlama")}</span>'
-                f'<span class="sv-chip">{t("3 adım")}</span></div>'
+                f'<span class="sv-chip">{t("2 adım")}</span></div>'
                 f'<span class="sv-chip sv-chip-dark">{_svg(_IC_LOCK)}{t("Yerel")}</span></div>'
             )
             with gr.Column(elem_classes=["sv-panel"]):
-                _head(None, t("Örnek sesi yükleyin ya da kaydedin"),
-                      t("Tek kişinin konuştuğu, müziksiz ve temiz <b>3–15 saniyelik WAV</b> en iyi sonucu "
-                        "verir (1–30 saniye kabul edilir)."), step="1")
-                # Dosya ya da mikrofon: aynı bileşen, aynı değer. Kayıt (Gradio tarayıcıda WAV'a çevirip yerel
-                # sunucuya yükler) dosya gibi generate_audio / kuyruk 1–30 sn denetiminden ve aynı
-                # auto_transcribe'dan geçer. "upload" ilk sırada: varsayılan görünüm 1.4.1'deki gibi.
-                c_reference = gr.Audio(
-                    label=t("Referans ses (gerekli)"), sources=["upload", "microphone"], type="filepath",
-                    buttons=["download"], elem_classes=["sv-audio", "sv-upload", "sv-mic", "sv-mic-ref"],
-                )
-                _html(_clone_mic_hint_html())
-                _html(_mic_status_html("klon"))
-                _html('<div class="sv-divider"></div>')
-                _head(None, t("Kayıtta ne söylendiğini yazın"),
-                      t("İsteğe bağlı ama önerilir: model kaydı anlayarak devam eder ve ses çok daha "
-                        "benzer çıkar. Boş bırakırsanız yalnız ses rengi kopyalanır."), step="2")
-                with gr.Row(elem_classes=["sv-transcribe-row"]):
-                    c_prompt_text = gr.Textbox(
-                        label=t("Referans sesin metni (isteğe bağlı)"),
-                        placeholder=t("Kayıtta tam olarak ne söylendiğini yazın ya da otomatik doldurun."),
-                        lines=2, scale=4,
-                    )
-                    c_transcribe_btn = gr.Button(
-                        t("Otomatik yazıya dök"), scale=1, min_width=200,
-                        elem_classes=["sv-btn", "sv-btn-soft"],
-                    )
+                _head(None, t("Referans ses"), t("Tek kişinin konuştuğu, müziksiz 3–15 sn en iyi sonucu verir."),
+                      step="1")
+                # Referans kartı (Taslak B). data-durum (_REF_JS): bos | mikrofon | kayit | hazirlaniyor | hazir.
+                with gr.Column(elem_classes=["sv-ref"], elem_id="sv-ref"):
+                    _html(_ref_kaydedici_html())
+                    ref_card = _html("", elem_classes=["sv-ref-kart-kap"])
+                    with gr.Column(visible=False, elem_classes=["sv-ref-metin"]) as ref_text_box:
+                        c_prompt_text = gr.Textbox(
+                            label=t("Kayıtta ne söyleniyor?"), lines=2,
+                            placeholder=t("Kayıtta tam olarak ne söylendiğini yazın ya da otomatik doldurun."),
+                        )
+                        with gr.Row(elem_classes=["sv-ref-metin-alt"]):
+                            _html('<p class="sv-fine">' + escape(t("İsteğe bağlı; ses çok daha benzer çıkar.")) + "</p>")
+                            c_transcribe_btn = gr.Button(t("Otomatik yazıya dök"), scale=0, min_width=0,
+                                                         elem_classes=["sv-btn", "sv-btn-soft"])
+                    with gr.Column(elem_classes=["sv-ref-kutuphane"]):
+                        with gr.Row(elem_classes=["sv-ref-kbar"]):
+                            lib_head = _html(_ref_kutuphane_bas_html(False))
+                            cl_open = gr.Button(t("Kütüphaneye ekle"), visible=False, interactive=False, scale=0,
+                                                min_width=0, elem_classes=["sv-btn", "sv-ref-ekle", "sv-ic-lib"])
+                        cl_note = _html("")
+                    # Değer taşıyıcı: kayıt ya da seçilen dosya buraya yüklenir (_REF_JS); görünmez. Klonlama,
+                    # kuyruk ve Otomatik yazıya dök bu değeri 1.4.4'teki gibi kullanır.
+                    c_reference = gr.Audio(label=t("Referans ses (gerekli)"), sources=["upload"], type="filepath",
+                                           buttons=["download"], elem_classes=["sv-ref-tasiyici"])
+                    ref_clear = gr.Button("x", elem_classes=["sv-ref-komut", "sv-ref-komut-temizle"])
+                    ref_empty = gr.Button("x", elem_classes=["sv-ref-komut", "sv-ref-komut-bosalt"])
                 _html('<div class="sv-divider"></div>')
                 _head(None, t("Yeni metni yazın"),
-                      t("Klonlanan ses bu metni okuyacak."), step="3")
+                      t("Klonlanan ses bu metni okuyacak."), step="2")
                 c_text = gr.Textbox(
                     label=t("Metin"), lines=4, max_length=kq.OGE_METIN_EN_FAZLA, value=t(_SAMPLE_TEXT),
                     placeholder=t("Klonlanan sesin okuyacağı metni yazın…"),
@@ -3703,42 +4550,6 @@ def _clone_tab(lib, tabs):
                         t("Klonla ve Üret"), variant="primary", scale=0, min_width=190,
                         elem_classes=["sv-btn", "sv-btn-primary"],
                     )
-                # 1.4.4: referansı Seslerim'e kaydetme (Dosya yükle'nin kuralları; bkz. clone_lib_check_ui). Tur 2:
-                # akordeon değil, hep görünen bölüm (gizlenen/katlanan bölüm yok).
-                _html('<div class="sv-divider"></div>')
-                with gr.Column(elem_classes=["sv-clone-lib"]):
-                    _head(_IC_LIB, t("Bu referansı Ses Kütüphanesi'ne kaydet"),
-                          escape(t("Referans kayıt ve metni Seslerim'e kaydedilir; sonra Ses Kütüphanesi'nden "
-                                   "seçip tekrar kullanırsınız. Üretilen ses değil, referans kayıt saklanır. "
-                                   "Kütüphane için kayıt 8–20 saniye olmalı.")))
-                    cl_info = gr.Markdown(t("Önce bir referans ses yükleyin."), elem_classes=["sv-fine-md"])
-                    with gr.Column(visible=False) as cl_range:
-                        with gr.Row(elem_classes=["sv-sliders"]):
-                            cl_start = gr.Slider(0, 20, value=0, step=0.1, label=t("Başlangıç (sn)"), min_width=200)
-                            cl_end = gr.Slider(0, 20, value=20, step=0.1, label=t("Bitiş (sn)"), min_width=200)
-                        cl_range_md = gr.Markdown("", elem_classes=["sv-fine-md"])
-                        cl_preview = gr.Audio(label=t("Hazırlanan kayıt (mono, 16-bit)"), type="filepath",
-                                              interactive=False, buttons=[], elem_classes=["sv-audio"])
-                        with gr.Row(elem_classes=["sv-transcribe-row"]):
-                            cl_text = gr.Textbox(label=t("Seçilen aralığın metni (gerekli)"), lines=2, scale=4,
-                                                 placeholder=t("Kayıtta tam olarak ne söylendiği…"))
-                            cl_transcribe = gr.Button(t("Otomatik yazıya dök"), scale=1, min_width=200,
-                                                      elem_classes=["sv-btn", "sv-btn-soft"])
-                        cl_transcribe_md = gr.Markdown("", elem_classes=["sv-fine-md"])
-                    cl_name = gr.Textbox(label=t("Ses adı"), max_length=60)
-                    cl_desc = gr.Textbox(label=t("Kısa açıklama (isteğe bağlı)"), max_length=160)
-                    cl_cat = gr.Textbox(label=t("Kategori"), value=t("Kişisel"), max_length=40)
-                    cl_consent = gr.Checkbox(label=t("Bu ses bana ait ya da sahibinden açık izin aldım."),
-                                             value=False, elem_classes=["sv-consent"])
-                    with gr.Row(elem_classes=["sv-actionbar"]):
-                        _html('<div class="sv-hint">' + t("<b>İzin kutucuğu zorunlu.</b><br>"
-                                                          "İşaretlenmeden kaydedilemez.") + "</div>")
-                        cl_save = gr.Button(t("Kaydet"), variant="primary", interactive=False, scale=0,
-                                            min_width=170, elem_classes=["sv-btn", "sv-btn-primary", "sv-ic-save"])
-                    with gr.Row(visible=False) as cl_go:
-                        gr.Button(t("Ses Kütüphanesi'ne git"), size="sm", scale=0, min_width=0,
-                                  elem_classes=["sv-btn", "sv-mini"]).click(
-                            lambda: gr.Tabs(selected="lib"), outputs=tabs, queue=False, show_progress="hidden")
         with gr.Column(scale=5, min_width=300, elem_classes=["sv-side"]):
             with gr.Column(elem_classes=["sv-card"]):
                 _head(*_result_head())
@@ -3757,6 +4568,40 @@ def _clone_tab(lib, tabs):
                 _html(_result_note())
             with gr.Column(elem_classes=["sv-card"]):
                 _html(_ethics())
+
+    # Ses Kütüphanesi'ne ekle penceresi (.sv-modal; Esc / Vazgeç / arka plan kapatır, girdiler kalır).
+    with gr.Column(visible=False, elem_classes=["sv-modal"]) as m_kap:
+        with gr.Column(elem_classes=["sv-modal-box", "sv-ref-pencere"]):
+            with gr.Column(visible=False, elem_classes=["sv-ref-form"]) as m_form:
+                _head(_IC_LIB, t("Ses Kütüphanesi'ne ekle"), escape(t("Bu kayıt ve metni Seslerim'e eklenir.")))
+                with gr.Column(visible=False, elem_classes=["sv-ref-bolum"]) as m_bolum:
+                    m_aralik = _html("")
+                    cl_aralik = gr.Textbox("", show_label=False, container=False, lines=1, max_lines=1,
+                                           elem_classes=["sv-ref-aralik-girdi"])
+                    cl_text = gr.Textbox(label=t("Seçilen bölümün metni (gerekli)"), lines=2,
+                                         placeholder=t("Kayıtta tam olarak ne söylendiği…"))
+                    with gr.Row(elem_classes=["sv-ref-metin-alt"]):
+                        cl_transcribe_md = gr.Markdown("", elem_classes=["sv-fine-md"])
+                        cl_transcribe = gr.Button(t("Otomatik yazıya dök"), scale=0, min_width=0,
+                                                  elem_classes=["sv-btn", "sv-btn-soft"])
+                with gr.Row(elem_classes=["sv-ref-iki"]):
+                    cl_name = gr.Textbox(label=t("Ses adı"), max_length=60, placeholder=t("Örn. Kendi sesim"),
+                                         elem_classes=["sv-modal-ilk"])
+                    cl_cat = gr.Textbox(label=t("Kategori"), value=t("Kişisel"), max_length=40)
+                cl_desc = gr.Textbox(label=t("Kısa açıklama (isteğe bağlı)"), max_length=160)
+                cl_consent = gr.Checkbox(label=t("Bu ses bana ait ya da sahibinden açık izin aldım."), value=False,
+                                         elem_classes=["sv-consent"])
+                with gr.Row(elem_classes=["sv-modal-actions"]):
+                    m_cancel = gr.Button(t("Vazgeç"), scale=0, min_width=0, elem_classes=["sv-btn", "sv-modal-cancel"])
+                    cl_save = gr.Button(t("Kütüphaneye ekle"), variant="primary", interactive=False, scale=0,
+                                        min_width=0, elem_classes=["sv-btn", "sv-btn-primary", "sv-ic-lib"])
+            with gr.Column(visible=False, elem_classes=["sv-ref-tamam"]) as m_done:
+                m_done_html = _html("")
+                with gr.Row(elem_classes=["sv-modal-actions"]):
+                    m_close = gr.Button(t("Kapat"), scale=0, min_width=0, elem_classes=["sv-btn", "sv-modal-cancel"])
+                    m_go = gr.Button(t("Bu sesle seslendir"), variant="primary", scale=0, min_width=0,
+                                     elem_classes=["sv-btn", "sv-btn-primary", "sv-modal-ilk"])
+
     _watch_failures(
         c_button.click, c_report_button,
         fn=_clone_generate, inputs=[c_text, c_reference, c_emotion, c_prompt_text],
@@ -3771,27 +4616,40 @@ def _clone_tab(lib, tabs):
                       inputs=[c_text, c_reference, c_emotion, c_prompt_text], show_progress="hidden",
                       concurrency_limit=None, concurrency_id="sv-kuyruk-islem")
 
-    # Kütüphaneye kaydetme: referans her değiştiğinde (dosya yükleme, mikrofon kaydı bitti, temizleme) yeniden
-    # hazırlanır. .change değil: girdi oynatıcısına değer-değişti olayı bağlanmaz (bkz. _bastan_baslat).
-    cl_full = gr.State(None)
-    cl_prepared = gr.State(None)
-    cl_long = gr.State(False)
-    for olay in (c_reference.upload, c_reference.stop_recording, c_reference.clear):
-        olay(clone_lib_check_ui, inputs=c_reference,
-             outputs=[cl_full, cl_prepared, cl_preview, cl_info, cl_range, cl_start, cl_end, cl_range_md,
-                      cl_long, cl_text, cl_go],
-             show_progress="hidden", api_visibility="private")
-    for slider in (cl_start, cl_end):
-        slider.release(upload_cut_ui, inputs=[cl_full, cl_start, cl_end],
-                       outputs=[cl_prepared, cl_preview, cl_range_md], api_visibility="private")
-    cl_transcribe.click(upload_transcribe_ui, inputs=cl_prepared, outputs=[cl_text, cl_transcribe_md],
-                        concurrency_limit=1, show_progress="full", api_visibility="private")
-    cl_consent.change(lambda v: gr.update(interactive=bool(v)), inputs=cl_consent, outputs=cl_save, queue=False)
-    # "Kaydedildi" anlık bildirimdir (1.4.4); sekme değişmez, "Ses Kütüphanesi'ne git" düğmesi kalır.
-    cl_save.click(_iletiyi_bildir(save_clone_ref_ui, i18n.get_lang(), 2),
-                  inputs=[cl_prepared, c_prompt_text, cl_text, cl_long, cl_name, cl_desc, cl_cat, cl_consent],
-                  outputs=[lib.voices, lib.selected, cl_go], api_visibility="private").success(
+    # Referans geldi (dosya ya da mikrofon kaydı, _REF_JS yükler): hazırla, kartı çiz. .change değil: girdi
+    # oynatıcısına değer-değişti olayı bağlanmaz (bkz. _bastan_baslat).
+    lang = i18n.get_lang()  # bu sayfanın dili: sunucu iletileri ve kart metinleri bu dilde
+    gizli = dict(show_progress="hidden", api_visibility="private")
+    ref_durum = gr.State({})
+    son_ses = gr.State(None)
+    ref_ciktilar = [ref_durum, ref_card, ref_text_box, lib_head, cl_note, cl_open, m_bolum, m_aralik, cl_aralik,
+                    cl_text, cl_transcribe_md]
+    c_reference.upload(_in_lang(ref_check_ui, lang), inputs=c_reference, outputs=ref_ciktilar, **gizli)
+    # _REF_JS komutları: Kaldır (metin de silinir) / yeniden kayıt ya da başka dosya (metin kalır).
+    ref_clear.click(_in_lang(ref_clear_ui, lang), outputs=[c_reference, *ref_ciktilar, c_prompt_text], queue=False,
+                    **gizli)
+    ref_empty.click(_in_lang(ref_clear_ui, lang), inputs=c_prompt_text,
+                    outputs=[c_reference, *ref_ciktilar, c_prompt_text], queue=False, **gizli)
+
+    cl_open.click(_in_lang(ref_lib_open_ui, lang), inputs=ref_durum, outputs=[m_kap, m_form, m_done], queue=False,
+                  **gizli)
+    for kapat in (m_cancel, m_close):
+        kapat.click(lambda: gr.update(visible=False), outputs=m_kap, queue=False, **gizli)
+    cl_transcribe.click(_in_lang(ref_bolum_yazi_ui, lang), inputs=[ref_durum, cl_aralik],
+                        outputs=[cl_text, cl_transcribe_md], concurrency_limit=1, show_progress="full",
+                        api_visibility="private")
+    cl_consent.change(lambda v: gr.update(interactive=bool(v)), inputs=cl_consent, outputs=cl_save, queue=False,
+                      show_progress="hidden")
+    cl_save.click(_in_lang(ref_lib_save_ui, lang),
+                  inputs=[ref_durum, cl_aralik, c_prompt_text, cl_text, cl_name, cl_desc, cl_cat, cl_consent],
+                  outputs=[lib.voices, lib.selected, m_form, m_done, m_done_html, cl_name, cl_desc, cl_consent,
+                           son_ses], **gizli).success(
         select_voice_ui, inputs=[lib.selected, lib.emotion, lib.text], outputs=lib.select_outputs)
+    # Bu sesle seslendir: pencere kapanır, Ses Kütüphanesi açılır, yeni ses seçili gelir, metin kutusuna geçilir.
+    m_go.click(lambda vid: (gr.update(visible=False), gr.Tabs(selected="lib"), vid), inputs=son_ses,
+               outputs=[m_kap, tabs, lib.selected], queue=False, **gizli).then(
+        select_voice_ui, inputs=[lib.selected, lib.emotion, lib.text], outputs=lib.select_outputs,
+        show_progress="hidden").then(None, js=_SESLENDIR_JS)
 
 
 # --- ⚡ Hızlı Mod (EMA Lightning) -----------------------------------------------
