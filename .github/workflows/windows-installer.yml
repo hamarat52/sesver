@@ -33,6 +33,7 @@ on:
       - "engines/**"
       - "voices/hazir/**"
       - "tools/mikrofon_duman.py"
+      - "tools/guncelleme_*.py"
       - "locales/**"
 
 permissions:
@@ -693,6 +694,11 @@ jobs:
     permissions:
       contents: read
     steps:
+      # 1.4.5: adım 4b'nin araçları (tools/guncelleme_deneme_sunucusu.py, tools/guncelleme_duman.py) için.
+      # Checkout artifact'tan ÖNCE: checkout çalışma klasörünü temizler.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Build artifact'ını indir
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -941,6 +947,124 @@ jobs:
           Get-Content (Join-Path $app 'sesver_log.txt') -TotalCount 40 -Encoding utf8 | Out-Host
           Stop-SesVer
 
+          # 4b) 1.4.5 UYGULAMA İÇİNDEN GÜNCELLEME ("Şimdi güncelle"), gerçek SesVer penceresinde gerçek tıklamayla.
+          #   Eski kurulum: kurulu VERSION 0.0.0'a çekilir (kod bu koşununki; SesVer kendini eski sanar, düğme
+          #   yalnız kurulum programıyla kurulmuş SesVer'de çıkar: unins000.exe + HKCU kaldırma kaydı).
+          #   GitHub yerine yerel deneme sunucusu (tools/guncelleme_deneme_sunucusu.py, yalnız 127.0.0.1): SesVer onu
+          #   yalnız SESVER_GUNCELLEME_DENEME_SUNUCUSU=http://127.0.0.1:<port> ile kullanır; adres/SHA-256 kuralları
+          #   GitHub'dakiyle aynı. Asset bu koşunun derlediği dist\SesVer-Kurulum-$VER.exe.
+          #   a) bozuk SHA-256: dosya iner ama ÇALIŞTIRILMAZ (hata şeridi, VERSION aynı, kurulum günlüğü yok, dosya silindi)
+          #   b) doğru SHA-256: indirme + doğrulama + SesVer kapanır + sessiz kurulum (yardımcı süreç) + yeni sürümle
+          #      kendiliğinden açılış (HTTP 200) + Seslerim / outputs / ayarlar.json korunur.
+          #   Tıklama tools/guncelleme_duman.py ile WebView2 hata ayıklama portundan (HKLM ilkesi, mikrofon-duman ile aynı
+          #   gerekçe: yükseltilmiş süreçte WEBVIEW2_* değişkenleri yok sayılır); adım sonunda ilke ve değişken kaldırılır.
+          $gPy = Join-Path $app 'python-embed\python.exe'
+          $gKlasor = Join-Path ([IO.Path]::GetTempPath()) 'sesver-guncelleme'
+          $gPort = 18765
+          $gExe = (Resolve-Path "dist\SesVer-Kurulum-$env:VER.exe").Path
+          # Kurulu dosyaların sürümü kurulum programındaki VERSION'dır (girdi sürümü farklı verilse de).
+          $gYeni = (Get-Content 'VERSION' -Raw -Encoding utf8).Trim([char]0xFEFF).Trim()
+          $gPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          if (-not (Test-Path $gPol)) { New-Item -Path $gPol -Force | Out-Null }
+          New-ItemProperty -Path $gPol -Name 'pythonw.exe' -PropertyType String -Value '--remote-debugging-port=9222' -Force | Out-Null
+          Remove-Item $gKlasor -Recurse -Force -ErrorAction SilentlyContinue
+          function Start-DenemeSunucusu([string]$ek) {
+            $gl = Join-Path $env:RUNNER_TEMP "sesver-guncelleme-sunucu$ek.jsonl"
+            $a = @('-E', '-s', 'tools\guncelleme_deneme_sunucusu.py', '--kurulum', $gExe, '--surum', $gYeni, '--port', "$gPort", '--gunluk', $gl)
+            if ($ek -eq '-bozuk') { $a += '--bozuk-sha' }
+            $p = Start-Process -FilePath $gPy -ArgumentList $a -PassThru -WindowStyle Hidden -RedirectStandardOutput "$gl.out" -RedirectStandardError "$gl.err"
+            for ($i = 0; $i -lt 30; $i++) {
+              try { if ((Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$gPort/saglik" -TimeoutSec 2).StatusCode -eq 200) { return $p } } catch { }
+              Start-Sleep -Seconds 1
+            }
+            Get-Content "$gl.err" -ErrorAction SilentlyContinue | Out-Host
+            throw "[guncelleme] deneme sunucusu ($ek) açılmadı"
+          }
+          function Get-DosyaOzeti([string]$f) { (Get-FileHash $f -Algorithm SHA256).Hash }
+          # Korunması gereken kullanıcı verisi: Seslerim'de ve outputs'ta birer işaret dosyası, ayarlar.json'da bir anahtar.
+          $gSes = Join-Path $app 'voices\seslerim\ci-guncelleme-isareti.txt'
+          $gCikti = Join-Path $app 'outputs\ci-guncelleme-isareti.wav'
+          New-Item -ItemType Directory -Force (Split-Path $gCikti) | Out-Null
+          Set-Content -Path $gSes -Value "ci $(Get-Date -Format o)"
+          [IO.File]::WriteAllBytes($gCikti, [byte[]](0..255))
+          $gAyar = Join-Path $app 'ayarlar.json'
+          $ay = if (Test-Path $gAyar) { Get-Content $gAyar -Raw -Encoding utf8 | ConvertFrom-Json } else { [pscustomobject]@{} }
+          $ay | Add-Member -NotePropertyName 'ci_guncelleme_isareti' -NotePropertyValue "ci-$env:GITHUB_RUN_ID" -Force
+          [IO.File]::WriteAllText($gAyar, ($ay | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+          $gOnce = @{ ses = Get-DosyaOzeti $gSes; cikti = Get-DosyaOzeti $gCikti }
+          Set-Content -Path (Join-Path $app 'VERSION') -Value '0.0.0' -NoNewline
+          $env:SESVER_GUNCELLEME_DENEME_SUNUCUSU = "http://127.0.0.1:$gPort"
+
+          # a) bozuk SHA-256
+          $gs1 = Start-DenemeSunucusu '-bozuk'
+          $ug = Test-Acilis 'güncelleme öncesi (taklit v0.0.0)' 10 (Join-Path $env:RUNNER_TEMP 'sesver-full-guncelleme-once.out.log')
+          & $gPy -E -s tools\guncelleme_duman.py --cdp http://127.0.0.1:9222 --uygulama $ug --beklenen dogrulama --ekran (Join-Path $env:RUNNER_TEMP 'sesver-guncelleme-sha-hatasi.png') |
+            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'sesver-guncelleme-sha-hatasi.json')
+          if ($LASTEXITCODE -ne 0) { throw "[guncelleme] bozuk SHA senaryosu geçmedi (çıkış $LASTEXITCODE)" }
+          if ((Get-Content (Join-Path $app 'VERSION') -Raw).Trim() -ne '0.0.0') { throw '[guncelleme] bozuk SHA sonrası VERSION değişti: kurulum çalışmış' }
+          if (Test-Path (Join-Path $gKlasor 'kurulum.log')) { throw '[guncelleme] bozuk SHA sonrası kurulum.log var: kurulum çalışmış' }
+          if (Get-ChildItem $gKlasor -Filter 'SesVer-Kurulum-*' -ErrorAction SilentlyContinue) { throw '[guncelleme] bozuk SHA sonrası indirilen dosya silinmedi' }
+          if ((Invoke-WebRequest -UseBasicParsing -Uri $ug -TimeoutSec 10).StatusCode -ne 200) { throw '[guncelleme] bozuk SHA sonrası SesVer yanıt vermiyor' }
+          $gIndirme1 = @(Get-Content (Join-Path $env:RUNNER_TEMP 'sesver-guncelleme-sunucu-bozuk.jsonl') | ConvertFrom-Json | Where-Object { $_.yol -like '/release-assets/*' })
+          if ($gIndirme1.Count -lt 1) { throw '[guncelleme] bozuk SHA senaryosunda indirme isteği görülmedi' }
+          Write-Host "[guncelleme] bozuk SHA-256: dosya indirildi ($($gIndirme1.Count) istek), doğrulanamadı, ÇALIŞTIRILMADI ve silindi; SesVer açık ($ug HTTP 200), VERSION 0.0.0."
+          Stop-Process -Id $gs1.Id -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+
+          # b) doğru SHA-256: uçtan uca güncelleme
+          $gs2 = Start-DenemeSunucusu ''
+          $gAyarOnce = Get-Content $gAyar -Raw -Encoding utf8 | ConvertFrom-Json
+          $gEskiPid = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($app, [StringComparison]::OrdinalIgnoreCase) -and $_.CommandLine -like '*desktop.py*' } | ForEach-Object { $_.ProcessId })
+          Write-Host "[guncelleme] güncelleme öncesi SesVer süreçleri: $($gEskiPid -join ', ')"
+          $gBas = Get-Date
+          & $gPy -E -s tools\guncelleme_duman.py --cdp http://127.0.0.1:9222 --uygulama $ug --beklenen kur --ekran (Join-Path $env:RUNNER_TEMP 'sesver-guncelleme-kuruluyor.png') |
+            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'sesver-guncelleme-kur.json')
+          if ($LASTEXITCODE -ne 0) { throw "[guncelleme] 'Şimdi güncelle' sonrası kurulum başlamadı ya da SesVer kapanmadı (çıkış $LASTEXITCODE)" }
+          foreach ($p in $gEskiPid) { if (Get-Process -Id $p -ErrorAction SilentlyContinue) { throw "[guncelleme] eski SesVer süreci (pid $p) hâlâ çalışıyor" } }
+          $gYardimci = Join-Path $gKlasor 'yardimci.log'
+          $gUrl = $null; $gSinir = (Get-Date).AddMinutes(15)
+          while ((Get-Date) -lt $gSinir) {
+            Start-Sleep -Seconds 3
+            if (-not (Select-String -Path $gYardimci -Pattern 'SesVer yeniden açıldı' -SimpleMatch -Quiet -ErrorAction SilentlyContinue)) { continue }
+            $sl = Join-Path $app 'sesver_log.txt'
+            if (-not (Select-String -Path $sl -Pattern 'Önceki güncellemenin sonucu' -SimpleMatch -Quiet -Encoding utf8 -ErrorAction SilentlyContinue)) { continue }
+            $m = Select-String -Path $sl -Pattern 'SesVer başlatılıyor \((http://127\.0\.0\.1:\d+)\)' -Encoding utf8 | Select-Object -First 1
+            if (-not $m) { continue }
+            $gUrl = $m.Matches[0].Groups[1].Value
+            try { if ((Invoke-WebRequest -UseBasicParsing -Uri $gUrl -TimeoutSec 10).StatusCode -eq 200) { break } } catch { }
+            $gUrl = $null
+          }
+          $gSure = [int]((Get-Date) - $gBas).TotalSeconds
+          Copy-Item $gYardimci (Join-Path $env:RUNNER_TEMP 'sesver-guncelleme-yardimci.log') -ErrorAction SilentlyContinue
+          Copy-Item (Join-Path $gKlasor 'kurulum.log') (Join-Path $env:RUNNER_TEMP 'sesver-guncelleme-kurulum.log') -ErrorAction SilentlyContinue
+          Write-Host '----- yardimci.log -----'; Get-Content $gYardimci -Encoding utf8 -ErrorAction SilentlyContinue | Out-Host
+          Write-Host '----- kurulum.log (Inno, son 15 satır) -----'; Get-Content (Join-Path $gKlasor 'kurulum.log') -Tail 15 -ErrorAction SilentlyContinue | Out-Host
+          Write-Host '----- sesver_log.txt (yeni sürüm, güncelleme satırları) -----'
+          Select-String -Path (Join-Path $app 'sesver_log.txt') -Pattern 'güncelle|Güncelle|SesVer başlatılıyor' -Encoding utf8 | ForEach-Object { Write-Host "  | $($_.Line)" }
+          if (-not $gUrl) { throw "[guncelleme] $gSure sn içinde yeni sürüm kendiliğinden açılmadı (yardımcı ve SesVer günlükleri yukarıda)" }
+          if (-not (Select-String -Path $gYardimci -Pattern 'kurulum bitti: çıkış kodu 0 (tamam)' -SimpleMatch -Quiet)) { throw '[guncelleme] yardımcı günlüğünde kurulum çıkış kodu 0 yok' }
+          if (-not (Select-String -Path (Join-Path $app 'sesver_log.txt') -Pattern "Önceki güncellemenin sonucu: tamam (kurulum kodu 0, hedef v$gYeni, şimdiki v$gYeni)" -SimpleMatch -Quiet -Encoding utf8)) { throw '[guncelleme] yeni sürüm güncelleme sonucunu tamam olarak okumadı' }
+          $gSurum = (Get-Content (Join-Path $app 'VERSION') -Raw).Trim()
+          if ($gSurum -ne $gYeni) { throw "[guncelleme] kurulumdan sonra VERSION '$gSurum' (beklenen $gYeni)" }
+          if ((Get-DosyaOzeti $gSes) -ne $gOnce.ses -or (Get-DosyaOzeti $gCikti) -ne $gOnce.cikti) { throw '[guncelleme] Seslerim/outputs işaret dosyası değişti ya da silindi' }
+          $gAyarSonra = Get-Content $gAyar -Raw -Encoding utf8 | ConvertFrom-Json
+          foreach ($k in $gAyarOnce.PSObject.Properties.Name) {
+            if (($gAyarOnce.$k | ConvertTo-Json -Compress -Depth 5) -ne ($gAyarSonra.$k | ConvertTo-Json -Compress -Depth 5)) { throw "[guncelleme] ayarlar.json '$k' değişti" }
+          }
+          $gIstek = @(Get-Content (Join-Path $env:RUNNER_TEMP 'sesver-guncelleme-sunucu.jsonl') | ConvertFrom-Json)
+          $gIndirme = @($gIstek | Where-Object { $_.yol -like '/release-assets/*' })
+          if ($gIndirme.Count -ne 1) { throw "[guncelleme] indirme isteği sayısı $($gIndirme.Count) (beklenen 1)" }
+          foreach ($r in $gIstek) { if ($r.govde -ne 0 -or $r.yontem -ne 'GET') { throw "[guncelleme] GET dışı ya da gövdeli istek: $($r | ConvertTo-Json -Compress)" } }
+          Write-Host "[guncelleme] deneme sunucusunun gördüğü istekler: $(($gIstek | ForEach-Object { "$($_.yontem) $($_.yol) [$($_.basliklar -join ',')] UA=$($_.user_agent)" }) -join ' ; ')"
+          Start-Sleep -Seconds 10; Save-Ekran 'sesver-guncelleme-sonrasi'
+          $gBoyut = (Get-Item $gExe).Length
+          Write-Host "[guncelleme] BAŞARILI: taklit v0.0.0 -> v$gYeni uygulama içinden (Şimdi güncelle, gerçek tıklama): $gBoyut bayt indirildi, SHA-256 doğrulandı, SesVer kapandı (pid $($gEskiPid -join ',')), sessiz kurulum çıkış 0, yeni sürüm kendiliğinden açıldı ($gUrl HTTP 200, $gSure sn), Seslerim/outputs/ayarlar.json korundu."
+          Stop-SesVer
+          Stop-Process -Id $gs2.Id -Force -ErrorAction SilentlyContinue
+          Remove-Item Env:\SESVER_GUNCELLEME_DENEME_SUNUCUSU -ErrorAction SilentlyContinue
+          Remove-ItemProperty -Path $gPol -Name 'pythonw.exe' -ErrorAction SilentlyContinue
+          Remove-Item $gSes, $gCikti -Force -ErrorAction SilentlyContinue
+
           # 5) "Sakla" ile kaldır → aynı yere yeniden kur: ortam yeniden inmemeli, SesVer açılmalı.
           $unKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{12D750B7-D7C7-400A-A81A-2A083B04A266}_is1'
           $o5 = Get-OrtamIzi
@@ -966,7 +1090,7 @@ jobs:
           for ($i = 0; $i -lt 300 -and ((Test-Path (Join-Path $app 'app.py')) -or (Test-Path (Join-Path $app 'python-embed'))); $i++) { Start-Sleep -Seconds 1 }
           if (Test-Path (Join-Path $app 'python-embed')) { throw 'Varsayılan sessiz kaldırmada python-embed silinmedi' }
           $global:LASTEXITCODE = 0
-          Write-Host "Tam test BAŞARILI: sessiz /ORTAMKUR ilk kurulumu 6/6|tamam (görünür konsol penceresi yok), kısayollar pythonw, ilk açılış $u1 ve ikinci açılış $u2 HTTP 200; üstüne yeniden kurulumda ve sakla ile kaldırıp yeniden kurulumda paketler yeniden inmedi (açılış $u5 HTTP 200), varsayılan kaldırma python-embed'i sildi."
+          Write-Host "Tam test BAŞARILI: sessiz /ORTAMKUR ilk kurulumu 6/6|tamam (görünür konsol penceresi yok), kısayollar pythonw, ilk açılış $u1 ve ikinci açılış $u2 HTTP 200; uygulama içinden güncelleme (Şimdi güncelle) bozuk SHA'da çalıştırmadı, doğru SHA'da v0.0.0 -> v$gYeni kurup $gUrl ile yeniden açtı; üstüne yeniden kurulumda ve sakla ile kaldırıp yeniden kurulumda paketler yeniden inmedi (açılış $u5 HTTP 200), varsayılan kaldırma python-embed'i sildi."
 
       - name: Tam açılış günlükleri ve ekran görüntüleri
         if: always()
@@ -978,6 +1102,8 @@ jobs:
             ${{ runner.temp }}/sesver-*.err
             ${{ runner.temp }}/sesver-*.png
             ${{ runner.temp }}/sesver_durum_*.txt
+            ${{ runner.temp }}/sesver-guncelleme-*.json
+            ${{ runner.temp }}/sesver-guncelleme-*.jsonl
           if-no-files-found: warn
           retention-days: 14
 

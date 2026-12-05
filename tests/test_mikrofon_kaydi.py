@@ -730,7 +730,13 @@ class NoDebugPortOutsideCiTests(unittest.TestCase):
                 metin = json.dumps(s, ensure_ascii=False)
                 if any(b in metin for b in ("remote-debugging", "use-fake-", "Edge\\\\WebView2")):
                     bulunan.append((jad, s.get("name", "")))
-        self.assertEqual(bulunan, [("mikrofon-duman", "Mikrofon kaydı duman testi (WebView2 sahte cihaz, tools/mikrofon_duman.py)")])
+        # 1.4.5: tam testin uygulama içi güncelleme adımı (4b) da "Şimdi güncelle"ye tıklamak için aynı HKLM
+        # ilkesiyle yalnız hata ayıklama portunu açar ve adım sonunda ilkeyi kaldırır.
+        self.assertEqual(bulunan, [("full-launch", "Sihirbaz ilk kurulumu (/VERYSILENT /ORTAMKUR) ve kısayoldan tam açılış"),
+                                   ("mikrofon-duman", "Mikrofon kaydı duman testi (WebView2 sahte cihaz, tools/mikrofon_duman.py)")])
+        tam = next(s["run"] for s in wf["jobs"]["full-launch"]["steps"] if "run" in s and "remote-debugging" in s["run"])
+        self.assertNotIn("use-fake-", tam)
+        self.assertIn("Remove-ItemProperty -Path $gPol -Name 'pythonw.exe'", tam)
 
 
 class SmokeToolWaitAndOutputTests(unittest.TestCase):

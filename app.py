@@ -14,7 +14,7 @@ from html import escape
 from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, Thread
-from time import perf_counter
+from time import perf_counter, sleep
 from types import SimpleNamespace
 from urllib.parse import quote
 from uuid import uuid4
@@ -27,6 +27,7 @@ import audio_prep
 import effects as fx
 import gecici
 import guncelleme
+import guncelleme_kur
 import hata_raporu
 import hizlandirma as hiz
 import i18n
@@ -2074,6 +2075,24 @@ body.sv-rtl .sv-mic-head, body.sv-rtl .sv-mic-msg, body.sv-rtl .sv-mic-meter { d
 .sv-update-result .sv-update-note { text-align: start; }
 .sv-update-result .sv-update-ok b { color: #1F7A4D; }
 .sv-update-result .sv-update-err b { color: #B3361C; }
+/* 1.4.5 uygulama içinden güncelleme: "Şimdi güncelle" (kartta ana düğme, şeritte küçük düğme), indirme
+   ilerleme çubuğu ve "İndirmeyi durdur". */
+.sv-update-go { align-self: stretch; }
+.sv-update-stop { align-self: flex-start; }
+.sv-ic-stop { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect x='6' y='6' width='12' height='12' rx='2' fill='black'/></svg>"); }
+.sv-update-num { color: var(--sv-muted); font-variant-numeric: tabular-nums; }
+.sv-update-bar { display: block; flex-basis: 100%; height: 8px; margin: 4px 0 2px; overflow: hidden;
+  border-radius: 999px; background: var(--sv-line); }
+.sv-update-bar > i { display: block; height: 100%; border-radius: inherit; background: var(--sv-coral);
+  transition: width .25s ease; }
+.sv-update-go-link { font: inherit; font-weight: 650; color: #fff; background: var(--sv-coral); border: 0;
+  border-radius: 999px; padding: 3px 14px; cursor: pointer; }
+.sv-update-go-link:hover { filter: brightness(.94); }
+.sv-update-go-link:focus-visible { outline: 2px solid var(--sv-ink); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .sv-update-bar > i { transition: none; } }
+/* Arapça: bildirim ve Güncellemeler kartındaki sonuç/ilerleme metni sağdan sola (çubuk da sağdan dolar). */
+body.sv-rtl .sv-update { direction: rtl; }
+body.sv-rtl .sv-update-num { unicode-bidi: plaintext; }
 /* Sonuç kartında ses hazır olunca çıkan "Efekt ekle" girişi (ikon: Efektler kartınınki). */
 .sv-fx-jump { align-self: flex-start; }
 .sv-ic-fx { --ic: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M4 7h10M18 7h2M4 17h2M10 17h10'/><circle cx='16' cy='7' r='2'/><circle cx='8' cy='17' r='2'/></svg>"); }
@@ -2584,6 +2603,34 @@ _SEKME_JS = """
         }
         setInterval(bagla, 500);
         bagla();
+    })();
+"""
+# Açılış şeridindeki "Şimdi güncelle" (1.4.5): Ayarlar'ı açar ve Güncellemeler kartındaki asıl düğmeye
+# basar (akış, ilerleme ve onay penceresi tek yerde: Ayarlar → Güncellemeler). Sekmeler tembel çizildiği
+# için düğme görünene kadar kısa aralıkla denenir.
+_GUNCELLE_JS = """
+    (() => {
+        if (window.__svGuncelle) return;
+        window.__svGuncelle = true;
+        document.addEventListener('click', (ev) => {
+            const d = ev.target.closest && ev.target.closest('[data-sv-guncelle]');
+            if (!d) return;
+            ev.preventDefault();
+            const ayar = document.querySelector('button.sv-top-ayarlar, .sv-top-ayarlar button');
+            if (ayar) ayar.click();
+            let n = 0;
+            const dene = () => {
+                const g = document.getElementById('sv-update-go');
+                const b = g && (g.tagName === 'BUTTON' ? g : g.querySelector('button'));
+                if (b && b.getClientRects().length && !b.disabled) {
+                    b.scrollIntoView({block: 'center'});
+                    b.click();
+                    return;
+                }
+                if (++n < 40) setTimeout(dene, 100);
+            };
+            setTimeout(dene, 150);
+        });
     })();
 """
 # Onay pencereleri (1.4.4; bkz. _onay_penceresi): görünür .sv-modal'a dialog rolü, ilk odak güvenli
@@ -3415,6 +3462,7 @@ def _page_js(lang):
 {_TEK_OYNATICI_JS}
 {_SEKME_JS}
 {_MODAL_JS}
+{_GUNCELLE_JS}
 {_SEED_JS}
 }}"""
 
@@ -3468,10 +3516,25 @@ def _guncelleme_bildirimi(lang):
     yeni sürüm yok/hata varsa bildirim gizli kalır. Bekleme en fazla kontrolün toplam
     süre sınırına kadardır ve kendi eşzamanlılık havuzunda çalışır; ses üretim
     kuyruğunu bekletmez.
+
+    1.4.5: çıktılar (üst şerit, Ayarlar → Güncellemeler sonucu, "Şimdi güncelle" düğmesi). Windows kurulum
+    programıyla kurulmuş SesVer'de yeni sürümün doğrulanabilir kurulum dosyası varsa düğme görünür ve
+    şeritteki "Şimdi güncelle" onu açar. Bir önceki uygulama içi güncellemenin sonucu (guncelleme_kur.
+    onceki_sonuc) ilk sayfa yüklemesinde bir kez gösterilir: başarı köşe bildirimi, başarısızlık şerit.
     """
     def goster():
-        metin = guncelleme.bildirim_html(guncelleme.sonuc(), lang=lang)
-        return gr.update(value=metin, visible=bool(metin))
+        onceki = guncelleme_kur.onceki_sonuc()
+        ileti = guncelleme.onceki_sonuc_iletisi(onceki, lang)
+        if ileti:
+            _bildir(ileti, sure=8)
+        bilgi = guncelleme.sonuc()
+        uygun = bool(bilgi is not None and bilgi.kurulum is not None and guncelleme_kur.guncellenebilir())
+        metin = guncelleme.onceki_sonuc_html(onceki, lang) or \
+            guncelleme.bildirim_html(bilgi, lang=lang, guncellenebilir=uygun, dugme=True)
+        kart = guncelleme.bildirim_html(bilgi, lang=lang, guncellenebilir=uygun)
+        return (gr.update(value=metin, visible=bool(metin)),
+                gr.update(value=kart, visible=True) if kart else gr.update(),
+                gr.update(visible=uygun))
     return goster
 
 
@@ -3498,8 +3561,7 @@ def _build_page(demo, lang):
         _html(_splash(), js_on_load=SPLASH_JS, elem_classes=["sv-splash-host"])
         queue_btn, settings_btn = _language_bar(lang)
         update_note = _html("", visible=False, elem_id="sv-update-note")
-        demo.load(_guncelleme_bildirimi(lang), outputs=update_note, show_progress="hidden",
-                  concurrency_limit=None, concurrency_id="sv-guncelleme", api_visibility="private")
+        # Bildirimin yükleme olayı Ayarlar sekmesi kurulduktan sonra bağlanır (çıktıları orada).
         # Önceki oturumdan bekleyen öğe varsa (kuyruk kendiliğinden başlamaz): her sekmede görünen bant.
         with gr.Row(visible=False, elem_classes=["sv-qbanner"]) as banner:
             banner_html = _html("")
@@ -3533,8 +3595,10 @@ def _build_page(demo, lang):
                 queue = _queue_tab(lang, lib)
 
             with gr.Tab(t("Ayarlar"), id="ayarlar", elem_id="sv-tab-ayarlar"):
-                accel_refresh, accel_out, update_check, accel_scanning = _settings_tab()
+                accel_refresh, accel_out, update_check, accel_scanning, upd = _settings_tab()
 
+        demo.load(_guncelleme_bildirimi(lang), outputs=[update_note, upd.result, upd.go], show_progress="hidden",
+                  concurrency_limit=None, concurrency_id="sv-guncelleme", api_visibility="private")
         # Sağ üst girişler: görünüm değişir (sekme), Ayarlar açılınca donanım taraması (~3 sn) yapılır.
         queue_btn.click(lambda: gr.Tabs(selected="kuyruk"), outputs=tabs, queue=False, show_progress="hidden")
         settings_btn.click(lambda: gr.Tabs(selected="ayarlar"), outputs=tabs, queue=False,
@@ -4319,14 +4383,135 @@ def _update_check_now_ui(lang):
 
     Kullanıcı bastığı için açılış ayarı kapalıyken de çalışır. İstek sürerken düğme pasif ve
     "Denetleniyor…" yazar; art arda basma ya da ikinci sekme yeni istek atmaz
-    (guncelleme.elle_denetle tek uçuş)."""
+    (guncelleme.elle_denetle tek uçuş). 1.4.5: yeni sürümün doğrulanabilir kurulum dosyası varsa ve bu
+    SesVer Windows kurulum programıyla kurulmuşsa "Şimdi güncelle" düğmesi görünür."""
     def denetle():
         yield (gr.update(value=t("Denetleniyor…", lang), interactive=False),
-               gr.update(value="", visible=False))
+               gr.update(value="", visible=False), gr.update())
         sonuc = guncelleme.elle_denetle()
+        uygun = bool(sonuc.durum == "yeni" and sonuc.kurulum is not None and guncelleme_kur.guncellenebilir())
         yield (gr.update(value=t("Güncellemeleri şimdi denetle", lang), interactive=True),
-               gr.update(value=guncelleme.denetim_html(sonuc, lang=lang), visible=True))
+               gr.update(value=guncelleme.denetim_html(sonuc, lang=lang, guncellenebilir=uygun), visible=True),
+               gr.update(visible=uygun, interactive=True))
     return denetle
+
+
+# --- Uygulama içinden güncelleme (1.4.5, yalnız Windows kurulum programıyla kurulmuş SesVer) -------
+# İndirme/doğrulama/kurulum guncelleme_kur.py'de; burada yalnız arayüz: ilerleme şeridi, durdurma,
+# kuyrukta iş varken açılır pencere, hata iletisi (her zaman Release sayfası bağlantısıyla).
+_GUNCELLEYICI = guncelleme_kur.Guncelleyici()
+_GUNCELLEME_YOKLAMA_SN = 0.25
+
+
+def _guncelleme_engeli():
+    """Kapanmadan önce kullanıcıya sorulacak işler: (kuyrukta bekleyen + süren üretim sayısı,
+    süren elle üretim var mı). Kuyruk kaydı okunamazsa (0, ...) döner; güncellemeyi engellemez."""
+    kuyruktaki, calisiyor = 0, False
+    try:
+        k = _kuyruk()
+        d = k.durum()
+        s = d.get("sayilar") or {}
+        kuyruktaki = int(s.get(kq.BEKLIYOR, 0)) + int(s.get(kq.URETILIYOR, 0))
+        calisiyor = bool(k.calisiyor)
+        elle = int(d.get("elle_bekleyen") or 0) > 0
+    except Exception as exc:  # noqa: BLE001
+        log.info("Güncelleme öncesi kuyruk okunamadı (%s).", exc)
+        elle = False
+    # Kuyruk çalışmıyorken model kilidi tutuluyorsa elle bir üretim (Üret, adaylar) sürüyordur.
+    elle = elle or (_model_lock.locked() and not calisiyor)
+    return kuyruktaki, elle
+
+
+def _guncelle_ui(lang, onayli=False):
+    """"Şimdi güncelle" (onayli=False) ve açılır penceredeki "Kapat ve güncelle" (onayli=True).
+
+    Çıktılar: (Şimdi güncelle, ilerleme şeridi, İndirmeyi durdur, sonuç şeridi, pencere, pencere metni).
+    Kuyrukta iş varsa önce pencere açılır ve indirme başlamaz; indirme sırasında iş eklendiyse pencere
+    kurulumdan hemen önce açılır (indirilen, doğrulanmış dosya bekler, yeniden inmez)."""
+    gizle = gr.update(visible=False)
+
+    def cikti(go=None, prog=None, stop=None, sonuc=None, kap=None, msg=None):
+        return tuple(gr.update() if x is None else x for x in (go, prog, stop, sonuc, kap, msg))
+
+    def hata(neden, sayfa=None):
+        return cikti(go=gr.update(visible=True, interactive=True), prog=gizle, stop=gizle, kap=gizle,
+                     sonuc=gr.update(value=guncelleme.kurulum_hata_html(neden, sayfa, lang), visible=True))
+
+    def sor(kuyruktaki, elle):
+        return cikti(go=gr.update(visible=True, interactive=True), prog=gizle, stop=gizle,
+                     kap=gr.update(visible=True), msg=guncelleme.kapanma_uyarisi(kuyruktaki, elle, lang))
+
+    def akis():
+        if not guncelleme_kur.guncellenebilir():
+            yield cikti(go=gizle, kap=gizle)
+            return
+        if _accel["busy"]:
+            yield hata("mesgul")
+            return
+        engel = _guncelleme_engeli()
+        if any(engel) and not onayli:
+            yield sor(*engel)
+            return
+        # İndirme sürerken "Şimdi güncelle" gizlenir (yerini ilerleme şeridi ve "İndirmeyi durdur" alır).
+        yield cikti(go=gizle, kap=gizle, sonuc=gizle,
+                    prog=gr.update(value=guncelleme.ilerleme_html({"asama": "denetleniyor"}, lang),
+                                   visible=True))
+        sayfa = None
+        hazir = _GUNCELLEYICI.hazir()
+        if hazir is not None:
+            kurulum = hazir[0]
+        else:
+            sonuc = guncelleme.elle_denetle()
+            sayfa = sonuc.sayfa or None
+            if sonuc.durum == "hata":
+                yield hata(sonuc.neden)
+                return
+            if sonuc.durum == "guncel":
+                yield cikti(go=gizle, prog=gizle, stop=gizle,
+                            sonuc=gr.update(value=guncelleme.denetim_html(sonuc, lang=lang), visible=True))
+                return
+            if sonuc.kurulum is None:
+                yield hata("kurulum_yok", sayfa)
+                return
+            kurulum = sonuc.kurulum
+        _GUNCELLEYICI.baslat(kurulum)  # sürüyorsa yeni indirme açmaz; aşağıda sürenin ilerlemesi izlenir
+        onceki = None
+        try:
+            while True:
+                d = _GUNCELLEYICI.anlik()
+                if d["asama"] not in ("indiriliyor", "dogrulaniyor"):
+                    break
+                metin = guncelleme.ilerleme_html(d, lang)
+                if metin != onceki:
+                    onceki = metin
+                    yield cikti(prog=gr.update(value=metin, visible=True), stop=gr.update(visible=True))
+                sleep(_GUNCELLEME_YOKLAMA_SN)
+        except GeneratorExit:  # sayfa kapandı: indirme yarım kalmasın diye durdurulur (dosya silinir)
+            _GUNCELLEYICI.iptal()
+            raise
+        d = _GUNCELLEYICI.anlik()
+        if d["asama"] == "iptal":
+            _bildir(t("İndirme durduruldu.", lang))
+            yield cikti(go=gr.update(visible=True, interactive=True), prog=gizle, stop=gizle)
+            return
+        if d["asama"] != "hazir":
+            yield hata(d.get("neden", "yanit"), sayfa)
+            return
+        engel = _guncelleme_engeli()
+        if any(engel) and not onayli:
+            yield sor(*engel)
+            return
+        yield cikti(stop=gizle, go=gizle, prog=gr.update(
+            value=guncelleme.ilerleme_html({"asama": "kuruluyor", "surum": kurulum.surum}, lang), visible=True))
+        try:
+            _GUNCELLEYICI.kur()
+        except guncelleme_kur.IndirmeHatasi as exc:
+            yield hata(exc.neden, sayfa)
+    return akis
+
+
+def _guncelleme_durdur():
+    _GUNCELLEYICI.iptal()
 
 
 def _settings_tab():
@@ -4379,13 +4564,33 @@ def _settings_tab():
                 update_now = gr.Button(t("Güncellemeleri şimdi denetle"), size="sm",
                                        elem_classes=["sv-btn", "sv-btn-soft", "sv-ic-refresh", "sv-update-now"])
                 update_result = _html("", visible=False, elem_classes=["sv-update-result"])
+                # 1.4.5: yalnız Windows kurulum programıyla kurulmuş SesVer'de ve yeni sürümün doğrulanabilir
+                # kurulum dosyası varsa görünür (_guncelleme_bildirimi, _update_check_now_ui).
+                update_go = gr.Button(t("Şimdi güncelle"), variant="primary", visible=False, elem_id="sv-update-go",
+                                      elem_classes=["sv-btn", "sv-btn-primary", "sv-ic-download", "sv-update-go"])
+                update_prog = _html("", visible=False, elem_classes=["sv-update-result", "sv-update-progress"])
+                update_stop = gr.Button(t("İndirmeyi durdur"), size="sm", visible=False,
+                                        elem_classes=["sv-btn", "sv-btn-soft", "sv-ic-stop", "sv-update-stop"])
+    update_onay = _onay_penceresi(t("Kapat ve güncelle"))
     # "Kaydedildi: …" anlık bildirimdir (1.4.4), kutunun altında kalıcı yazı değil. Bildirim kuyruk ister.
     update_check.input(_bildirerek(_update_toggle_ui, lang), inputs=update_check,
                        show_progress="hidden", concurrency_limit=None, concurrency_id="sv-ayar")
     # trigger_mode="once": istek sürerken yeni tıklama yok sayılır; ayrıca sunucuda tek uçuş.
-    update_now.click(_update_check_now_ui(lang), outputs=[update_now, update_result], trigger_mode="once",
+    update_now.click(_update_check_now_ui(lang), outputs=[update_now, update_result, update_go], trigger_mode="once",
                      concurrency_limit=1, concurrency_id="sv-guncelleme-elle", show_progress="hidden",
                      api_visibility="private")
+    # "Şimdi güncelle": indirme arka planda (tek indirme, guncelleme_kur.Guncelleyici); olay ilerlemeyi
+    # yoklar. Kendi sınırsız havuzunda: ses üretimini beklemez, onu bekletmez.
+    upd_out = [update_go, update_prog, update_stop, update_result, update_onay.kap, update_onay.msg]
+    update_go.click(_guncelle_ui(lang), outputs=upd_out, trigger_mode="once", show_progress="hidden",
+                    concurrency_limit=None, concurrency_id="sv-guncelleme-kur", api_visibility="private")
+    update_onay.yes.click(lambda: gr.update(visible=False), outputs=update_onay.kap, queue=False,
+                          show_progress="hidden").then(
+        _guncelle_ui(lang, onayli=True), outputs=upd_out, show_progress="hidden", concurrency_limit=None,
+        concurrency_id="sv-guncelleme-kur", api_visibility="private")
+    update_onay.no.click(lambda: gr.update(visible=False), outputs=update_onay.kap, queue=False,
+                         show_progress="hidden")
+    update_stop.click(_guncelleme_durdur, queue=False, show_progress="hidden", api_visibility="private")
     refresh_out = [status, install, rollback, need]
 
     def enable_gpu():
@@ -4409,7 +4614,8 @@ def _settings_tab():
 
     rescan.click(lambda: scanning(force=True), outputs=status, queue=False, show_progress="hidden").then(
         lambda: _accel_refresh(force=True), outputs=refresh_out, show_progress="hidden")
-    return lambda: _accel_refresh(), refresh_out, update_check, scanning
+    return (lambda: _accel_refresh(), refresh_out, update_check, scanning,
+            SimpleNamespace(result=update_result, go=update_go))
 
 
 # --- Üretim kuyruğu: akşam sıraya koy, sabah sonuçları gör ------------------------------

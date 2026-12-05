@@ -463,6 +463,9 @@ def _run_window(server):
         width=1280, height=860, min_size=(900, 600),
         background_color="#0f1115", js_api=api,
     )
+    # 1.4.5 "Şimdi güncelle": kurulum yardımcısı başlayınca SesVer pencereyi kapatmakla aynı yoldan
+    # kapanır (main: geçici dosyalar silinir, süreç biter); yardımcı bu sürecin bitmesini bekler.
+    app.guncelleme_kur.kapatici_kaydet(window.destroy)
     webview.start(_load_ui, (window, server, api))
 
 

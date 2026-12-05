@@ -292,9 +292,9 @@ class OnayPencereleriTests(_Ortak):
         kaynak = (ROOT / "app.py").read_text(encoding="utf-8") + (ROOT / "kuyruk_arayuz.py").read_text(encoding="utf-8")
         self.assertNotIn("sv-confirm", kaynak)
         pencereler = self.sinifli("Column", "sv-modal")
-        # Sayfa başına: ses silme, Hızlı Mod'u kaldır, kuyruğu boşalt, içe aktarma önizlemesi ve hata raporu
-        # (hata raporu düğmesi olan 5 sekmenin her birinde) = 9.
-        self.assertEqual(len(pencereler), 9 * N)
+        # Sayfa başına: ses silme, Hızlı Mod'u kaldır, kuyruğu boşalt, içe aktarma önizlemesi, hata raporu
+        # (hata raporu düğmesi olan 5 sekmenin her birinde) ve 1.4.5'ten beri "Şimdi güncelle" kuyruk uyarısı = 10.
+        self.assertEqual(len(pencereler), 10 * N)
         self.assertTrue(all(p.visible is False for p in pencereler))  # açılışta kapalı
         for metin in ("Escape", "'Tab'", "aria-modal", "role", "dialog"):
             self.assertIn(metin, app._MODAL_JS)

@@ -1,4 +1,9 @@
-"""Açılışta "yeni sürüm var" kontrolü (Aşama 1 — yalnız bildirim, otomatik güncelleme YOK).
+"""Açılışta "yeni sürüm var" kontrolü. Kendiliğinden indirme ya da kurma YOK.
+
+Aşama 1 (bildirim) bu dosyadadır. Aşama 2 (1.4.5, yalnız Windows kurulum programıyla kurulmuş
+SesVer): kullanıcı "Şimdi güncelle"ye basınca kurulum dosyası indirilir, SHA-256 ile doğrulanır ve
+kurulur; indirme/kurma guncelleme_kur.py ve guncelleme_yardimci.py'dedir. Bu dosya o akış için
+yalnız GitHub yanıtından kurulum dosyasının bilgisini (``Kurulum``) süzer ve arayüz metinlerini üretir.
 
 Akış: başlatıcı (desktop.py / app.py) açılışta `baslat()` çağırır; GitHub'ın
 "latest release" uç noktası arka plan thread'inde tek bir GET ile sorgulanır.
@@ -26,6 +31,7 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass
+from typing import Optional
 
 import i18n
 import surum
@@ -48,10 +54,97 @@ _KAPALI = {"0", "false", "hayir", "hayır", "no", "off"}
 _SURUM_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)$")
 
 
+# --- Aşama 2: kurulum dosyası bilgisi (yalnız aynı yanıttan; ek istek yok) -----------------
+# Windows kurulum dosyası yalnız bu reponun o sürüm release'inden gelir. Adres GitHub'ın verdiği
+# yanıttan alınmaz, sürümden kurulur ve yanıttaki browser_download_url harfi harfine bununla aynı
+# olmalıdır; değilse kurulum bilgisi yok sayılır (düğme çıkmaz, bugünkü bağlantı kalır).
+GITHUB = "https://github.com"
+KURULUM_EN_BUYUK = 200 * 1024 * 1024   # bugün ~5,9 MB; sınır bozuk/yanıltıcı yanıta karşı
+KURULUM_EN_KUCUK = 64 * 1024
+_ETIKET_RE = re.compile(r"v(\d{1,4})\.(\d{1,4})\.(\d{1,4})")
+_OZET_RE = re.compile(r"[0-9a-f]{64}")
+# CI ve yerel deneme için GitHub yerine bu makinedeki sahte sunucu (tools/guncelleme_deneme_sunucusu.py).
+# Yalnız http://127.0.0.1:<port> biçimi kabul edilir; başka her değer yok sayılır (bkz. README Privacy policy).
+DENEME_DEGISKENI = "SESVER_GUNCELLEME_DENEME_SUNUCUSU"
+_DENEME_RE = re.compile(r"http://" + re.escape("127.0.0.1") + r":\d{2,5}")
+
+
+def deneme_sunucusu(ortam=None):
+    """Geçerli bir yerel deneme sunucusu verilmişse adresi ("http://127.0.0.1:8765"), yoksa ""."""
+    deger = (os.environ if ortam is None else ortam).get(DENEME_DEGISKENI, "").strip()
+    return deger if _DENEME_RE.fullmatch(deger) else ""
+
+
+def api_adresi(ortam=None):
+    """GitHub latest release API adresi (deneme sunucusu verilmişse onun aynı yolu)."""
+    deneme = deneme_sunucusu(ortam)
+    return f"{deneme}/repos/{REPO}/releases/latest" if deneme else API_URL
+
+
+def kurulum_adresi(surum_, ortam=None):
+    """Bir sürümün Windows kurulum dosyasının TEK kabul edilen adresi."""
+    kok = deneme_sunucusu(ortam) or GITHUB
+    return f"{kok}/{REPO}/releases/download/v{surum_}/SesVer-Kurulum-{surum_}.exe"
+
+
+@dataclass(frozen=True)
+class Kurulum:
+    surum: str      # "1.4.5"
+    ad: str         # "SesVer-Kurulum-1.4.5.exe"
+    adres: str      # kurulum_adresi(surum)
+    boyut: int      # bayt (GitHub asset size)
+    sha256: str     # 64 küçük onaltılık karakter (asset digest; yoksa release notundaki SHA256 bloğu)
+
+
+def _digest_ozeti(digest):
+    if isinstance(digest, str) and digest.startswith("sha256:"):
+        ozet = digest[len("sha256:"):].strip().lower()
+        if _OZET_RE.fullmatch(ozet):
+            return ozet
+    return ""
+
+
+def _not_ozeti(govde, ad):
+    """Release notundaki "<64 hex>  <dosya adı>" satırı (CI'ın yazdığı SHA256 bloğu)."""
+    if not isinstance(govde, str):
+        return ""
+    m = re.search(rf"^\s*([0-9a-fA-F]{{64}})\s+\*?{re.escape(ad)}\s*$", govde, re.M)
+    return m.group(1).lower() if m else ""
+
+
+def kurulum_bilgisi(veri, surum_, ortam=None):
+    """GitHub yanıtından ``surum_`` sürümünün Windows kurulum dosyası (Kurulum) ya da None.
+
+    Kurallar (biri tutmazsa None): etiket tam ``v<surum_>``; asset adı tam ``SesVer-Kurulum-<surum_>.exe``;
+    browser_download_url tam ``kurulum_adresi(surum_)``; durum ``uploaded``; boyut makul; SHA-256 özeti var
+    (asset ``digest`` alanı, yoksa release notundaki SHA256 satırı) ve iki kaynak varsa birbirini tutar.
+    """
+    if not isinstance(veri, dict) or veri.get("tag_name") != f"v{surum_}" or not _ETIKET_RE.fullmatch(f"v{surum_}"):
+        return None
+    ad = f"SesVer-Kurulum-{surum_}.exe"
+    asset = next((a for a in (veri.get("assets") or []) if isinstance(a, dict) and a.get("name") == ad), None)
+    if asset is None:
+        return None
+    adres = kurulum_adresi(surum_, ortam)
+    if asset.get("browser_download_url") != adres or asset.get("state", "uploaded") != "uploaded":
+        return None
+    boyut = asset.get("size")
+    if isinstance(boyut, bool) or not isinstance(boyut, int) or not KURULUM_EN_KUCUK <= boyut <= KURULUM_EN_BUYUK:
+        return None
+    ozet, notta = _digest_ozeti(asset.get("digest")), _not_ozeti(veri.get("body"), ad)
+    if ozet and notta and ozet != notta:
+        return None  # iki kaynak çelişiyor: hiçbirine güvenilmez
+    ozet = ozet or notta
+    if not ozet:
+        return None
+    return Kurulum(surum_, ad, adres, boyut, ozet)
+
+
 @dataclass(frozen=True)
 class YeniSurum:
     surum: str      # "1.2.3" (v öneki temizlenmiş)
     sayfa: str      # release sayfası (guvenli_sayfa(): yalnız bu reponun releases/latest ya da releases/tag/vX.Y.Z adresi)
+    kurulum: Optional[Kurulum] = None  # Windows kurulum dosyası (kurulum_bilgisi); yoksa None
 
 
 def surum_parcala(metin):
@@ -112,8 +205,8 @@ class _Yanit(Exception):
 
 
 def _son_surum(istek, zaman_asimi):
-    """GitHub'daki son kararlı sürüm: (uzak_surum, guvenli_sayfa). Kullanılamazsa _Yanit."""
-    veri = istek(API_URL, zaman_asimi)
+    """GitHub'daki son kararlı sürüm: (uzak_surum, guvenli_sayfa, Kurulum|None). Kullanılamazsa _Yanit."""
+    veri = istek(api_adresi(), zaman_asimi)
     if not isinstance(veri, dict):
         raise _Yanit("beklenmeyen yanıt")
     if veri.get("draft") or veri.get("prerelease"):
@@ -124,7 +217,8 @@ def _son_surum(istek, zaman_asimi):
         raise _Yanit(f"tanınmayan sürüm etiketi {etiket!r}")
     # Bağlantı yalnız bu reponun gerçek bir release yolu olabilir; başka her adres yerine sabit adres.
     sayfa = guvenli_sayfa(veri.get("html_url"))
-    return ".".join(str(p) for p in parcalar), sayfa
+    uzak = ".".join(str(p) for p in parcalar)
+    return uzak, sayfa, kurulum_bilgisi(veri, uzak)
 
 
 def kontrol_et(yerel=None, zaman_asimi=ZAMAN_ASIMI_SN, istek=_istek_yap, kayit=None):
@@ -135,7 +229,7 @@ def kontrol_et(yerel=None, zaman_asimi=ZAMAN_ASIMI_SN, istek=_istek_yap, kayit=N
     yerel = surum.__version__ if yerel is None else yerel
     kayit = log.info if kayit is None else kayit
     try:
-        veri = istek(API_URL, zaman_asimi)
+        veri = istek(api_adresi(), zaman_asimi)
         if not isinstance(veri, dict):
             kayit("Güncelleme kontrolü: beklenmeyen yanıt, atlandı.")
             return None
@@ -153,7 +247,7 @@ def kontrol_et(yerel=None, zaman_asimi=ZAMAN_ASIMI_SN, istek=_istek_yap, kayit=N
             return None
         sayfa = guvenli_sayfa(veri.get("html_url"))
         kayit("Güncelleme kontrolü: yeni sürüm var v%s (yerel %s).", uzak, yerel)
-        return YeniSurum(uzak, sayfa)
+        return YeniSurum(uzak, sayfa, kurulum_bilgisi(veri, uzak))
     except Exception as exc:  # noqa: BLE001 — internet yok/rate limit/bozuk yanıt: sessiz kal
         kayit("Güncelleme kontrolü yapılamadı (%s: %s); bildirim gösterilmeyecek.",
                  type(exc).__name__, str(exc)[:120])
@@ -173,6 +267,7 @@ class Denetim:
     uzak: str = ""      # GitHub'daki son sürüm (guncel/yeni)
     sayfa: str = ""     # yalnız guvenli_sayfa() süzgecinden geçmiş adres (yeni)
     neden: str = ""     # hata: "internet" | "zaman_asimi" | "sinir" | "yanit"
+    kurulum: Optional[Kurulum] = None  # yeni: Windows kurulum dosyası (kurulum_bilgisi), yoksa None
 
 
 def _hata_nedeni(exc):
@@ -223,14 +318,14 @@ class _ElleDenetleyici:
     def _denetle(yerel, zaman_asimi, istek):
         yerel = surum.__version__ if yerel is None else yerel
         try:
-            uzak, sayfa = _son_surum(istek, zaman_asimi)
+            uzak, sayfa, kurulum = _son_surum(istek, zaman_asimi)
         except Exception as exc:  # noqa: BLE001 — her hata kullanıcıya kısa nedenle gösterilir
             neden = _hata_nedeni(exc)
             log.info("Elle güncelleme denetimi yapılamadı (%s: %s).", type(exc).__name__, str(exc)[:120])
             return Denetim("hata", yerel, neden=neden)
         if daha_yeni_mi(uzak, yerel):
             log.info("Elle güncelleme denetimi: yeni sürüm var v%s (yerel %s).", uzak, yerel)
-            return Denetim("yeni", yerel, uzak, sayfa)
+            return Denetim("yeni", yerel, uzak, sayfa, kurulum=kurulum)
         log.info("Elle güncelleme denetimi: güncel (yerel %s, son %s).", yerel, uzak)
         return Denetim("guncel", yerel, uzak)
 
@@ -248,10 +343,11 @@ def _neden_metni(neden, lang=None):
     return t("GitHub'dan beklenmeyen bir yanıt geldi.", lang)
 
 
-def denetim_html(sonuc, platform=None, lang=None):
+def denetim_html(sonuc, platform=None, lang=None, guncellenebilir=False):
     """Elle denetimin sonucu (``lang`` dilinde). Yeni sürümde açılıştaki bildirimin aynısı."""
     if sonuc.durum == "yeni":
-        return bildirim_html(YeniSurum(sonuc.uzak, sonuc.sayfa), platform=platform, lang=lang)
+        return bildirim_html(YeniSurum(sonuc.uzak, sonuc.sayfa, sonuc.kurulum), platform=platform, lang=lang,
+                             guncellenebilir=guncellenebilir)
     if sonuc.durum == "guncel":
         metin = t("SesVer güncel: v{surum} (GitHub'daki son sürüm: v{uzak}).", lang, surum=sonuc.yerel,
                   uzak=sonuc.uzak)
@@ -262,25 +358,150 @@ def denetim_html(sonuc, platform=None, lang=None):
             f'<span class="sv-update-note">{html.escape(neden)}</span></div>')
 
 
-def bildirim_html(bilgi, platform=None, lang=None):
-    """Arayüzde gösterilecek küçük bildirim (``lang`` dilinde). bilgi None ise boş metin."""
+def _release_baglantisi(sayfa, lang):
+    sayfa = html.escape(guvenli_sayfa(sayfa), quote=True)
+    return (f'<a href="{sayfa}" target="_blank" rel="noopener noreferrer">'
+            f'{html.escape(t("Release sayfası", lang))}</a>')
+
+
+def _windows_talimati(lang):
+    return t("Güncellemek için release sayfasındaki yeni kurulum programını "
+             "(SesVer-Kurulum-Windows.exe) indirip çalıştırın; ayarlarınız ve sesleriniz korunur.", lang)
+
+
+def bildirim_html(bilgi, platform=None, lang=None, guncellenebilir=False, dugme=False):
+    """Arayüzde gösterilecek küçük bildirim (``lang`` dilinde). bilgi None ise boş metin.
+
+    ``guncellenebilir`` (yalnız Windows kurulum programıyla kurulmuş SesVer ve yanıtta doğrulanabilir bir
+    kurulum dosyası varsa, bkz. guncelleme_kur.guncellenebilir): talimat "Şimdi güncelle" akışını anlatır;
+    ``dugme`` ise şeride Ayarlar'daki "Şimdi güncelle" düğmesini açan bir düğme de konur (açılış şeridi).
+    Release sayfası bağlantısı her durumda kalır."""
     if bilgi is None:
         return ""
     platform = sys.platform if platform is None else platform
-    if platform.startswith("win"):
-        talimat = t("Güncellemek için release sayfasındaki yeni kurulum programını "
-                    "(SesVer-Kurulum-Windows.exe) indirip çalıştırın; ayarlarınız ve sesleriniz korunur.", lang)
+    guncellenebilir = bool(guncellenebilir and platform.startswith("win") and bilgi.kurulum is not None)
+    if guncellenebilir:
+        talimat = t("SesVer yeni sürümü indirip doğrular, kurar ve yeniden açılır; "
+                    "ayarlarınız ve sesleriniz korunur.", lang)
+    elif platform.startswith("win"):
+        talimat = _windows_talimati(lang)
     else:
         talimat = t("Mac'te şimdilik yeni sürümü release sayfasından indirin; "
                     "ayrıntı README'deki “Güncelleme” bölümünde.", lang)
     # Savunma derinliği: YeniSurum başka yoldan kurulmuş olsa da HTML'e yalnız güvenli adres yazılır.
-    sayfa = html.escape(guvenli_sayfa(bilgi.sayfa), quote=True)
     baslik = html.escape(t("Yeni sürüm var: v{surum}", lang, surum=bilgi.surum))
+    git = ""
+    if guncellenebilir and dugme:
+        git = (f'<button type="button" class="sv-update-go-link" data-sv-guncelle="1">'
+               f'{html.escape(t("Şimdi güncelle", lang))}</button>')
     return (
-        f'<div class="sv-update" role="status"><b>{baslik}</b> '
-        f'<a href="{sayfa}" target="_blank" rel="noopener noreferrer">{html.escape(t("Release sayfası", lang))}</a>'
+        f'<div class="sv-update" role="status"><b>{baslik}</b> {git}'
+        f'{_release_baglantisi(bilgi.sayfa, lang)}'
         f'<span class="sv-update-note">{html.escape(talimat)}</span></div>'
     )
+
+
+# --- Aşama 2 arayüz metinleri: indirme ilerlemesi, hata, kuyruk uyarısı, önceki sonuç ----------
+_ONDALIK_VIRGUL = {"tr", "de", "es", "fr", "pt", "ru"}
+
+
+def _mb(bayt, lang):
+    metin = f"{bayt / (1024 * 1024):.1f}"
+    return metin.replace(".", ",") if (lang or i18n.get_lang()) in _ONDALIK_VIRGUL else metin
+
+
+def ilerleme_html(durum, lang=None):
+    """guncelleme_kur.Guncelleyici.anlik() görüntüsünden ilerleme şeridi (indiriliyor/dogrulaniyor/kuruluyor)."""
+    asama = durum.get("asama")
+    surum_ = durum.get("surum", "")
+    if asama == "denetleniyor":
+        return (f'<div class="sv-update sv-update-prog" role="status" aria-live="polite" data-sv-durum="denetleniyor">'
+                f'<b>{html.escape(t("Denetleniyor…", lang))}</b></div>')
+    if asama == "kuruluyor":
+        baslik = t("Kurulum başlıyor. SesVer birazdan kapanıp v{surum} ile yeniden açılacak.", lang, surum=surum_)
+        return (f'<div class="sv-update sv-update-prog" role="status" aria-live="polite" data-sv-durum="kuruluyor">'
+                f'<b>{html.escape(baslik)}</b></div>')
+    alinan, toplam = int(durum.get("alinan") or 0), int(durum.get("toplam") or 0)
+    yuzde = min(100, int(alinan * 100 / toplam)) if toplam else 0
+    if asama == "dogrulaniyor":
+        baslik, yuzde = t("Dosya doğrulanıyor (SHA-256)…", lang), 100
+    else:
+        baslik = t("v{surum} indiriliyor…", lang, surum=surum_)
+    sayi = t("{alinan} / {toplam} MB", lang, alinan=_mb(alinan, lang), toplam=_mb(toplam, lang))
+    oran = t("%{yuzde}", lang, yuzde=yuzde)
+    not_ = t("İndirme bitince dosya doğrulanır; sonra SesVer kapanır ve kurulum başlar.", lang)
+    return (f'<div class="sv-update sv-update-prog" role="status" aria-live="polite" data-sv-durum="{asama}">'
+            f'<b>{html.escape(baslik)}</b> <span class="sv-update-num">{html.escape(sayi)} · {html.escape(oran)}</span>'
+            f'<span class="sv-update-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" '
+            f'aria-valuenow="{yuzde}"><i style="width:{yuzde}%"></i></span>'
+            f'<span class="sv-update-note">{html.escape(not_)}</span></div>')
+
+
+def _kurulum_neden_metni(neden, lang=None):
+    # Her metin t("...") ile sabit yazılır (tools/i18n_anahtarlar.py yalnız literal çağrıları toplar).
+    if neden == "dogrulama":
+        return t("İndirilen dosya doğrulanamadı: SHA-256 özeti GitHub'daki değerle tutmuyor. "
+                 "Dosya çalıştırılmadı ve silindi.", lang)
+    if neden == "eksik":
+        return t("Dosya eksik ya da beklenenden farklı indi; çalıştırılmadı.", lang)
+    if neden == "adres":
+        return t("Kurulum dosyası beklenmeyen bir adresten geldi; çalıştırılmadı.", lang)
+    if neden == "disk":
+        return t("İndirilen dosya diske yazılamadı; boş alanı kontrol edin.", lang)
+    if neden == "kurulum_yok":
+        return t("Bu sürümün doğrulanabilir kurulum dosyası bulunamadı.", lang)
+    if neden == "baslatilamadi":
+        return t("Kurulum başlatılamadı.", lang)
+    if neden == "mesgul":
+        return t("Ekran kartı hızlandırma kurulumu sürerken güncellenemez; bitince yeniden deneyin.", lang)
+    return _neden_metni(neden, lang)
+
+
+def kurulum_hata_html(neden, sayfa=None, lang=None):
+    """Güncelleme yapılamadı: kısa neden + bugünkü yol (Release sayfası ve Windows talimatı)."""
+    baslik = t("Güncelleme yapılamadı.", lang)
+    return (f'<div class="sv-update sv-update-err" role="alert" data-sv-durum="hata" data-sv-neden="{html.escape(neden)}">'
+            f'<b>{html.escape(baslik)}</b> <span>{html.escape(_kurulum_neden_metni(neden, lang))}</span> '
+            f'{_release_baglantisi(sayfa or RELEASES_URL, lang)}'
+            f'<span class="sv-update-note">{html.escape(_windows_talimati(lang))}</span></div>')
+
+
+def kapanma_uyarisi(kuyruktaki, elle, lang=None):
+    """Kuyrukta iş ya da süren bir elle üretim varken "Şimdi güncelle": açılır pencere metni (Markdown)."""
+    satirlar = [f'**{t("SesVer kapanıp güncellensin mi?", lang)}**']
+    if kuyruktaki:
+        satirlar.append(t("Kuyrukta {n} üretim var. SesVer kapanınca süren parça yarıda kalır; işler silinmez, "
+                          "yeniden açılınca **Kaldığı yerden devam et** ile sürer.", lang, n=kuyruktaki))
+    if elle:
+        satirlar.append(t("Şu anda bir ses üretiliyor; SesVer kapanınca bu üretim yarıda kalır.", lang))
+    return "\n\n".join(satirlar)
+
+
+def onceki_sonuc_html(sonuc, lang=None):
+    """Bir önceki güncellemenin sonucu (guncelleme_kur.onceki_sonuc): başarıda "" (köşe bildirimi yeter),
+    başarısızlıkta Release sayfası bağlantılı şerit."""
+    if not sonuc or sonuc.get("durum") == "tamam":
+        return ""
+    durum = sonuc.get("durum")
+    if durum == "iptal":
+        metin = t("Güncelleme iptal edildi; SesVer önceki sürümle (v{surum}) açıldı.", lang,
+                  surum=surum.__version__)
+    elif durum == "dogrulama":
+        metin = t("Kurulum dosyası doğrulanamadı ve çalıştırılmadı; SesVer önceki sürümle (v{surum}) açıldı.", lang,
+                  surum=surum.__version__)
+    else:
+        metin = t("Güncelleme kurulamadı (kurulum programı kodu {kod}); SesVer önceki sürümle (v{surum}) açıldı.",
+                  lang, kod=sonuc.get("kod", "?"), surum=surum.__version__)
+    return (f'<div class="sv-update sv-update-err" role="alert" data-sv-durum="onceki-{html.escape(str(durum))}">'
+            f'<b>{html.escape(metin)}</b> {_release_baglantisi(RELEASES_URL, lang)}'
+            f'<span class="sv-update-note">{html.escape(_windows_talimati(lang))}</span></div>')
+
+
+def onceki_sonuc_iletisi(sonuc, lang=None):
+    """Başarılı güncellemeden sonraki ilk açılışta köşe bildirimi; yoksa ""."""
+    if sonuc and sonuc.get("durum") == "tamam":
+        return t("SesVer v{surum} sürümüne güncellendi.", lang, surum=surum.__version__)
+    return ""
 
 
 class ArkaPlanKontrol:

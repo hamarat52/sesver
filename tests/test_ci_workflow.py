@@ -159,6 +159,32 @@ class PinnedActionsTests(unittest.TestCase):
                         run.index("Test-TekrarIndirmeYok 'sakla-yeniden'"))
         self.assertNotIn("continue-on-error", data["jobs"]["full-launch"]["steps"][-2])
 
+    def test_full_launch_updates_from_inside_the_app(self):
+        """1.4.5 adım 4b: gerçek pencerede "Şimdi güncelle": bozuk SHA çalıştırılmaz, doğru SHA kurulup yeni
+        sürümle kendiliğinden açılır, kullanıcı verisi korunur; araçlar için checkout artifact'tan önce."""
+        data = _workflow()
+        adimlar = data["jobs"]["full-launch"]["steps"]
+        self.assertTrue(adimlar[0]["uses"].startswith("actions/checkout@"))
+        self.assertTrue(adimlar[1]["uses"].startswith("actions/download-artifact@"))
+        run = adimlar[-2]["run"]
+        blok = run[run.index("# 4b) 1.4.5"):run.index('# 5) "Sakla"')]
+        for parca in ("Set-Content -Path (Join-Path $app 'VERSION') -Value '0.0.0'",
+                      "$env:SESVER_GUNCELLEME_DENEME_SUNUCUSU = \"http://127.0.0.1:$gPort\"",
+                      "$gs1 = Start-DenemeSunucusu '-bozuk'", "--beklenen dogrulama", "--beklenen kur",
+                      "throw '[guncelleme] bozuk SHA sonrası kurulum.log var: kurulum çalışmış'",
+                      "'kurulum bitti: çıkış kodu 0 (tamam)'",
+                      "Önceki güncellemenin sonucu: tamam (kurulum kodu 0, hedef v$gYeni, şimdiki v$gYeni)",
+                      "throw '[guncelleme] Seslerim/outputs işaret dosyası değişti ya da silindi'",
+                      "[guncelleme] BAŞARILI:", "Remove-Item Env:\\SESVER_GUNCELLEME_DENEME_SUNUCUSU",
+                      "Remove-ItemProperty -Path $gPol -Name 'pythonw.exe'"):
+            self.assertIn(parca, blok)
+        self.assertLess(blok.index("--beklenen dogrulama"), blok.index("--beklenen kur"))
+        # Adım, 4. açılıştan sonra ve "sakla" ile kaldırmadan önce (o ölçüm python-embed'i güncellemeden sonra alır).
+        self.assertLess(run.index("$u2 = Test-Acilis 'ikinci açılış'"), run.index("# 4b) 1.4.5"))
+        self.assertLess(run.index("# 4b) 1.4.5"), run.index("$o5 = Get-OrtamIzi"))
+        yukle = next(s for s in adimlar if s.get("name") == "Tam açılış günlükleri ve ekran görüntüleri")
+        self.assertIn("sesver-guncelleme-*.json", yukle["with"]["path"])
+
 
 if __name__ == "__main__":
     unittest.main()

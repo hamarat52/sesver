@@ -16,7 +16,8 @@ SIGNPATH_SENTENCE = ("Free code signing provided by [SignPath.io](https://about.
                      "certificate by [SignPath Foundation](https://signpath.org)")
 
 # SesVer'in kendisinin (ya da başlatıcının) bağlandığı sunucuları içerebilen dosyalar.
-RUNTIME_FILES = ("app.py", "desktop.py", "guncelleme.py", "hizlandirma.py", "hata_raporu.py", "audio_prep.py",
+RUNTIME_FILES = ("app.py", "desktop.py", "guncelleme.py", "guncelleme_kur.py", "guncelleme_yardimci.py",
+                 "hizlandirma.py", "hata_raporu.py", "audio_prep.py",
                  "voice_designer.py", "voice_library.py", "i18n.py", "engines/ema.py", "WINDOWS_BASLAT.bat",
                  "macos_ortak.sh", "windows/SesVer.iss")
 # Kodda geçen ama SesVer'in bağlanmadığı adresler: kullanıcıya gösterilen metin, yorum, SVG ad alanı.
@@ -129,6 +130,26 @@ class PrivacyPolicyTests(unittest.TestCase):
                      "https://policies.python.org/pypi.org/Privacy-Notice/", "https://huggingface.co/privacy"):
             self.assertIn(link, policy)
 
+    def test_in_app_update_row_matches_code(self):
+        """1.4.5 "Şimdi güncelle": README satırı koddaki adres, başlıklar ve SHA-256 denetimiyle aynı."""
+        policy = _section("Privacy policy")
+        satir = next(r for r in policy.splitlines() if r.startswith("| Only when you click **Şimdi güncelle**"))
+        for parca in ("`api.github.com`, `github.com`", "`SesVer-Kurulum-<version>.exe`", "without a body",
+                      "`User-Agent: SesVer/<version>`, `Accept`", "SHA-256", "deleted and not run",
+                      "`sesver-guncelleme`", "never starts on its own", "Mac, Linux and source"):
+            self.assertIn(parca, satir)
+        g = (ROOT / "guncelleme.py").read_text(encoding="utf-8")
+        self.assertIn('GITHUB = "https://github.com"', g)
+        self.assertIn('return f"{kok}/{REPO}/releases/download/v{surum_}/SesVer-Kurulum-{surum_}.exe"', g)
+        kur = (ROOT / "guncelleme_kur.py").read_text(encoding="utf-8")
+        ac = kur.split("def _ac(")[1].split("\ndef ")[0]
+        self.assertEqual(re.findall(r'"([A-Za-z-]+)": ', ac), ["Accept", "User-Agent"])
+        self.assertIn('method="GET"', ac)
+        self.assertIn('KLASOR_ADI = "sesver-guncelleme"', kur)
+        self.assertIn("hmac.compare_digest(h.hexdigest(), kurulum.sha256)", kur)
+        self.assertIn("SESVER_GUNCELLEME_DENEME_SUNUCUSU", policy)
+        self.assertIn("**Şimdi güncelle**'ye bastığınızda", policy.split("**Türkçe özet:**")[1])
+
     def test_download_cdns_and_installer_option_are_described(self):
         # Bulgu D: indirmeler sağlayıcıların CDN adreslerine yönlenir (2026-11-07 curl -I ile görüldü:
         # GitHub release → release-assets.githubusercontent.com, HF LFS → *.cdn.hf.co).
@@ -154,6 +175,10 @@ def _iss_mesajlari(dil):
 # kırmızı olur: kurulum metni politikadan geri kalmaz (siberguvenlik 1.2.1 bulgu F).
 OZET_KARSILIKLARI = (
     ("Every start", ("GuncellemeAciklama", "her açılışta GitHub"), ("GuncellemeAciklama", "at every start whether")),
+    # 1.4.5: uygulama içinden güncelleme (ne zaman: yalnız siz basınca; nereye: GitHub; ne gönderilmez).
+    ("Only when you click **Şimdi güncelle**",
+     ("GuncellemeAciklama", "yalnız siz Şimdi güncelle'ye basınca GitHub'dan indirir; kişisel veri gönderilmez"),
+     ("GuncellemeAciklama", "only when you click Update now; no personal data is sent")),
     ("First-time setup (Windows installer page", ("GizlilikOzeti", "kurulum"), ("GizlilikOzeti", "setup")),
     ("after an update that changes a lock file in `kilit/`",
      ("GizlilikOzeti", "paketleri değiştiren güncellemeler"), ("GizlilikOzeti", "updates that change its packages")),

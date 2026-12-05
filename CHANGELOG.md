@@ -1,5 +1,15 @@
 # Değişiklikler
 
+## 1.4.5 (2026-12-05)
+
+- Windows'ta uygulama içinden güncelleme: SesVer'i kurulum programıyla kurduysanız yeni sürüm çıkınca **Ayarlar → Güncellemeler**'de (ve sayfanın üstündeki "Yeni sürüm var" bildiriminde) **Şimdi güncelle** düğmesi çıkar. Bastığınızda SesVer yeni kurulum dosyasını yalnız bu projenin GitHub release'inden indirir; indirme ilerlemesi görünür, **İndirmeyi durdur** ile vazgeçebilirsiniz.
+- İndirilen dosya çalıştırılmadan önce SHA-256 özetiyle GitHub'ın yayımladığı değere karşı doğrulanır; tutmazsa dosya silinir, çalıştırılmaz ve release sayfası bağlantısıyla açık bir ileti çıkar. Başka bir adresten gelen dosya da reddedilir.
+- Kuyrukta bekleyen ya da süren bir üretim (ya da o an süren bir ses üretimi) varsa SesVer kapanmadan önce açılır pencereyle sorar (Esc = Vazgeç); işler silinmez, yeniden açılınca "Kaldığı yerden devam et" ile sürer.
+- Kurulum sessiz yapılır (yalnız ilerleme penceresi), bitince SesVer yeni sürümle kendiliğinden açılır ve köşede "SesVer v1.4.5 sürümüne güncellendi" der. Seslerim, outputs ve ayarlar aynen kalır; "Açılışta güncellemeleri denetle" seçiminiz değişmez. Kurulum başarısız olur ya da iptal edilirse eski sürüm yerinde kalır, SesVer onunla açılıp ne olduğunu ve release sayfasını gösterir.
+- İnternet yoksa ya da GitHub yanıt vermezse ne olduğu yazılır; release sayfası bağlantısı her durumda yerinde.
+- Mac, Linux ve kaynak koddan (git/ZIP) çalıştırmada düğme yok; davranış 1.4.4 ile aynı. Hiçbir şey kendiliğinden indirilmez ya da kurulmaz.
+- Gizlilik politikası (README) ve kurulumdaki gizlilik sayfası yeni indirme isteğini anlatır: yalnız siz bastığınızda, yalnız GitHub'dan, kişisel veri gönderilmeden.
+
 ## 1.4.4 (2026-12-04)
 
 - Ses Klonlama'dan kütüphaneye kaydetme: klonladığınız referans kaydı ad verip doğrudan Ses Kütüphanesi'ne (Seslerim) kaydedebilirsiniz; üretilen sesi indirip Ses Oluştur → Dosya yükle'ye yeniden yüklemeniz gerekmez. "Klonla ve Üret"in altındaki **Bu referansı Ses Kütüphanesi'ne kaydet** bölümünü kullanın. Kaydedilen, klonun ürettiği ses değil referans kayıt ve metnidir (klondan klon kaliteyi düşürür).

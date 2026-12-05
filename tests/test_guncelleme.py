@@ -328,11 +328,16 @@ class ArayuzTests(unittest.TestCase):
     def test_load_bildirimi_gizli_ve_gorunur(self):
         import app
         with patch.object(app.guncelleme, "sonuc", return_value=None):
-            self.assertEqual(app._guncelleme_bildirimi("tr")()["visible"], False)
+            serit, kart, go = app._guncelleme_bildirimi("tr")()
+        self.assertEqual(serit["visible"], False)
+        self.assertNotIn("value", kart)  # Ayarlar kartına dokunulmaz
+        self.assertEqual(go["visible"], False)
         with patch.object(app.guncelleme, "sonuc", return_value=g.YeniSurum("1.5.0", g.RELEASES_URL)):
-            cikti = app._guncelleme_bildirimi("tr")()
+            cikti, kart, go = app._guncelleme_bildirimi("tr")()
         self.assertTrue(cikti["visible"])
         self.assertIn("Yeni sürüm var: v1.5.0", cikti["value"])
+        self.assertIn("Yeni sürüm var: v1.5.0", kart["value"])  # 1.4.5: Ayarlar kartında da
+        self.assertFalse(go["visible"])  # bu makine Windows kurulum programıyla kurulmuş değil
 
     def test_build_app_ag_istegi_baslatmaz(self):
         import app
@@ -493,11 +498,12 @@ class ElleDenetimArayuzTests(unittest.TestCase):
                           return_value=g.Denetim("guncel", "1.4.1", "1.4.1")) as denetle:
             adimlar = list(app._update_check_now_ui("tr")())
         denetle.assert_called_once_with()
-        (dugme1, sonuc1), (dugme2, sonuc2) = adimlar
+        (dugme1, sonuc1, go1), (dugme2, sonuc2, go2) = adimlar
         self.assertEqual((dugme1["value"], dugme1["interactive"]), ("Denetleniyor…", False))
         self.assertFalse(sonuc1["visible"])
         self.assertEqual((dugme2["value"], dugme2["interactive"]), ("Güncellemeleri şimdi denetle", True))
         self.assertTrue(sonuc2["visible"])
+        self.assertFalse(go2["visible"])  # güncel: "Şimdi güncelle" yok
         self.assertIn("SesVer güncel: v1.4.1", sonuc2["value"])
         with patch.object(app.guncelleme, "elle_denetle", return_value=g.Denetim("hata", "1.4.1", neden="internet")):
             son = list(app._update_check_now_ui("en")())[-1]
