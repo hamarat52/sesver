@@ -2,6 +2,18 @@
 
 HamaratLabs tarafından geliştirilmiştir.
 
+**[Web sitesi](https://hamaratlabs.com/sesver)** ·
+[Windows için indir](https://github.com/hamarat52/sesver/releases/latest/download/SesVer-Kurulum-Windows.exe) ·
+[Mac için indir](https://github.com/hamarat52/sesver/releases/latest/download/SesVer-macOS.dmg) ·
+[Tüm sürümler](https://github.com/hamarat52/sesver/releases) ·
+[HamaratLabs](https://hamaratlabs.com/uretiyorum)
+
+[![Son sürüm](https://img.shields.io/github/v/release/hamarat52/sesver?label=s%C3%BCr%C3%BCm)](https://github.com/hamarat52/sesver/releases/latest)
+
+**English:** SesVer is a free, open-source (MIT) desktop app for Turkish
+text-to-speech and voice cloning that runs fully on your own computer
+(VoxCPM2 based, Windows and macOS). [Website](https://hamaratlabs.com/sesver)
+
 **Yerel Türkçe ses üretimi + ses klonlama; açık kaynak (MIT) ve tamamen ücretsiz.** Metninizi yazın, **Üret**'e basın, sonucu dinleyip WAV olarak indirin. Hesap, API anahtarı veya ücretli servis gerekmez.
 
 <a href="https://github.com/hamarat52/sesver/releases/download/v1.4.0/SesVer-Tanitim-1.4.0.mp4"><img src="docs/screenshots/tanitim-video-kapak.jpg" alt="SesVer tanıtım videosu: izlemek için tıklayın (35 sn)" width="480"></a>
