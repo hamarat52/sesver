@@ -34,6 +34,7 @@ on:
       - "voices/hazir/**"
       - "tools/mikrofon_duman.py"
       - "tools/guncelleme_*.py"
+      - "tools/onarim_duman.py"
       - "locales/**"
 
 permissions:
@@ -1242,5 +1243,59 @@ jobs:
           name: sesver-mikrofon-duman
           path: |
             ${{ runner.temp }}/sesver-mikrofon*
+          if-no-files-found: warn
+          retention-days: 14
+
+  # 1.4.6: bozuk PyTorch'u tanı ve onar, GERÇEK Windows + gerçek PyTorch (GPU'suz: kilit\torch-pypi.txt).
+  # Ortam mikrofon-duman'daki gibi bat'ın kendisiyle kurulur. tools/onarim_duman.py: sağlam kurulumda
+  # gereksiz onarım yok; az disk; DLL çıkarılır → SesVer tanır → onarır → PyTorch yeni süreçte açılır;
+  # sahipsiz DLL temizlenir; başlatıcı PyTorch açılmadan "tamam" demez; başlatıcının yer denetimi.
+  # Ekran kartı (CUDA) derlemesi burada sınanamaz (kart yok).
+  onarim-duman:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: SesVer ortamını kur (WINDOWS_BASLAT.bat /yalniz-kurulum)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $yk = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" `
+                  -ArgumentList '/d', '/c', 'call', "`"$PWD\WINDOWS_BASLAT.bat`"", '/yalniz-kurulum' `
+                  -WorkingDirectory $PWD -WindowStyle Hidden -PassThru
+          $null = $yk.Handle
+          $bitti = $yk.WaitForExit(45 * 60 * 1000)
+          if (-not $bitti) { & taskkill.exe /T /F /PID $yk.Id | Out-Host }
+          $kod = if ($bitti) { $yk.ExitCode } else { 124 }
+          Copy-Item 'kurulum_log.txt' (Join-Path $env:RUNNER_TEMP 'sesver-onarim-kurulum_log.txt') -ErrorAction SilentlyContinue
+          Get-Content 'kurulum_log.txt' -Tail 40 -Encoding utf8 -ErrorAction SilentlyContinue | Out-Host
+          $durum = Get-Content 'kurulum_durum.txt' -TotalCount 1 -ErrorAction SilentlyContinue
+          if ($kod -ne 0 -or $durum -notlike '*|tamam') { throw "WINDOWS_BASLAT.bat /yalniz-kurulum başarısız (çıkış $kod, durum '$durum')" }
+          # Sağlam ilk kurulum: PyTorch sınanır, onarım (ek indirme) çalışmaz.
+          if (-not (Select-String -Path 'kurulum_log.txt' -Pattern '6/6|PyTorch sinaniyor' -SimpleMatch -Quiet)) { throw 'PyTorch sınaması günlükte yok' }
+          if (Select-String -Path 'kurulum_log.txt' -Pattern 'PyTorch onariliyor' -SimpleMatch -Quiet) { throw 'Sağlam kurulumda gereksiz onarım çalıştı' }
+
+      - name: Bozma ve onarma (tools/onarim_duman.py)
+        shell: pwsh
+        env:
+          SESVER_GUNCELLEME_KONTROLU: "0"
+          PYTHONIOENCODING: utf-8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+          & (Join-Path $PWD 'python-embed\python.exe') -E -s tools\onarim_duman.py --ci --bat 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'sesver-onarim-duman.log')
+          if ($LASTEXITCODE -ne 0) { throw "Onarım duman testi başarısız (çıkış $LASTEXITCODE)" }
+
+      - name: Onarım duman testi kanıtı
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sesver-onarim-duman
+          path: |
+            ${{ runner.temp }}/sesver-onarim*
           if-no-files-found: warn
           retention-days: 14

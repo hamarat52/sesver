@@ -185,6 +185,17 @@ class PinnedActionsTests(unittest.TestCase):
         yukle = next(s for s in adimlar if s.get("name") == "Tam açılış günlükleri ve ekran görüntüleri")
         self.assertIn("sesver-guncelleme-*.json", yukle["with"]["path"])
 
+    def test_repair_smoke_runs_on_real_windows(self):
+        """1.4.6: DLL çıkar → tanı → onar → aç, az disk, sağlam kurulumda onarım yok; hata job'u kırmızı yapar."""
+        job = _workflow()["jobs"]["onarim-duman"]
+        self.assertEqual(job["runs-on"], "windows-latest")
+        self.assertNotIn("if", job)
+        kur, duman = job["steps"][1]["run"], job["steps"][2]["run"]
+        self.assertIn("throw 'Sağlam kurulumda gereksiz onarım çalıştı'", kur)
+        self.assertIn("tools\\onarim_duman.py --ci --bat", duman)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { throw", duman)
+        self.assertFalse(any("continue-on-error" in s for s in job["steps"]))
+
 
 if __name__ == "__main__":
     unittest.main()

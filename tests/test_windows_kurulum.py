@@ -255,6 +255,56 @@ class BatAkisTests(unittest.TestCase):
             ham.encode("ascii")  # echo/komut satırlarında Türkçe karakter yok (konsol kod sayfası)
 
 
+class PyTorchVeDiskTests(unittest.TestCase):
+    """1.4.6: yer denetimi indirmeden önce, PyTorch açılmadan "tamam" yok (statik; gerçek koşu CI onarim-duman)."""
+
+    def setUp(self):
+        self.bat = "\n".join(bat_satirlari())
+
+    def test_yer_denetimi_her_indirmeden_once(self):
+        b = self.bat
+        self.assertLess(b.index('call :yer_yeter 2560 "2.5"\nif errorlevel 1 goto :hata'), b.index("call :embed_kur\n"))
+        ilk = b.split("\n:ilk_kurulum\n")[1].split("\n:kurulum_bitti\n")[0]
+        self.assertLess(ilk.index('call :yer_yeter 2048 "2"\nif errorlevel 1 goto :hata'), ilk.index("call :kilitli_kur"))
+        self.assertLess(ilk.index("onarim.py --disk-yeter %CUDA_ETIKET%"),
+                        ilk.index('call :kilitli_kur "kilit\\torch-%CUDA_ETIKET%.txt"'))
+        yer = b.split("\n:yer_yeter\n")[1].split("\n:torch_dogrula\n")[0]
+        self.assertIn("Disk alani yetersiz - en az %~2 GB gerekir, %SV_BOS_GB% GB bos", yer)
+        self.assertIn('if "%SV_BOS_MB%"=="" exit /b 0', yer)  # ölçülemezse engellemez
+
+    def test_pytorch_acilmadan_isaret_yazilmaz(self):
+        b = self.bat
+        ilk = b.split("\n:ilk_kurulum\n")[1].split("\n:kurulum_bitti\n")[0]
+        esitle = b.split("\n:esitle_voxcpm\n")[1].split("\n:esitle_hata\n")[0]
+        for blok in (ilk, esitle):
+            dogrula = blok.index("call :torch_dogrula\nif errorlevel 1 goto :torch_acilmiyor")
+            self.assertLess(blok.rindex("call :kilitli_kur"), dogrula)
+            self.assertLess(dogrula, blok.index('move /y "%MARK%.yeni" "%MARK%"'))
+        acilmiyor = b.split("\n:torch_acilmiyor\n")[1].split("\n:baslat\n")[0]
+        self.assertNotRegex(acilmiyor, r'(?m)^(?:move|echo tamam)')
+        self.assertIn('if "%SV_YK%"=="1" goto :yk_hata', acilmiyor)
+        self.assertIn("goto :gpu_fix_bitti", acilmiyor)  # normal kipte SesVer yine açılır
+
+    def test_yarim_cuda_kalintisi_cpu_kurulumundan_once_temizlenir(self):
+        ilk = self.bat.split("\n:gpu_yer_var\n")[1].split("\n:gpu_yer_yok\n")[0]
+        self.assertLess(ilk.index('if "%SV_HASH_HATASI%"=="1" goto :hata'), ilk.index("onarim.py --temizle"))
+        self.assertLess(ilk.index("onarim.py --temizle"), ilk.index("goto :torch_islemci"))
+        self.assertIn('set "SV_EK=--no-deps --no-cache-dir"', ilk)
+
+    def test_basarisiz_kart_duzeltmesi_denendi_sayilmaz(self):
+        b = self.bat.split("\n:gpu_fix_dogrula\n")[1].split("\n:gpu_fix_bitti\n")[0]
+        basarisiz = b.split('"%PYEXE%" onarim.py --onar %CUDA_ETIKET%\n')[1]
+        self.assertTrue(basarisiz.startswith("if not errorlevel 1 goto :gpu_fix_isaretle\n"))
+        self.assertIn('echo %CUDA_ETIKET%>"%GPU_FIX_MARK%.yer"\ngoto :gpu_fix_bitti', basarisiz)
+        self.assertIn('echo %CUDA_ETIKET%>"%GPU_FIX_MARK%.ilk"\ngoto :gpu_fix_bitti', basarisiz)
+
+    def test_isaret_adlari_ve_cikis_kodlari_onarim_ile_ayni(self):
+        sys.path.insert(0, str(ROOT))
+        import onarim
+        self.assertIn(f"%%~dpI{onarim.GPU_ISARET_AD}", self.bat)
+        self.assertEqual((onarim.CIKIS_YER_YOK, onarim.CIKIS_BOZUK, onarim.CIKIS_ESKISI_DURUYOR), (3, 4, 5))
+
+
 # ---------------------------------------------------------------- durum satırı biçimi
 
 DURUM_CAGRISI = re.compile(r'^call :durum (\S+) "([^"]*)"$')

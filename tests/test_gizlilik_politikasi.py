@@ -182,7 +182,7 @@ OZET_KARSILIKLARI = (
     ("First-time setup (Windows installer page", ("GizlilikOzeti", "kurulum"), ("GizlilikOzeti", "setup")),
     ("after an update that changes a lock file in `kilit/`",
      ("GizlilikOzeti", "paketleri değiştiren güncellemeler"), ("GizlilikOzeti", "updates that change its packages")),
-    ("once more at start if the installed PyTorch cannot use the card",
+    ("at most twice more at start if the installed PyTorch cannot use the card",
      ("GizlilikOzeti", "NVIDIA kartta PyTorch, gerekirse açılışta da"),
      ("GizlilikOzeti", "PyTorch on NVIDIA cards, at startup too if needed")),
     ("First **Generate**", ("GizlilikOzeti", "ilk üretimde indirme"), ("GizlilikOzeti", "downloaded on the first generation")),
@@ -193,6 +193,11 @@ OZET_KARSILIKLARI = (
      ("GizlilikOzeti", "the transcription model")),
     ("Only when you click **Hızlı Mod'u indir**", ("GizlilikOzeti", "sizin başlattığınız indirmeler"),
      ("GizlilikOzeti", "downloads you start yourself")),
+    # 1.4.6: Onar'ı kullanıcı başlatır; başlatıcının tek seferlik onarımı kurulumun/güncellemenin parçasıdır.
+    ("When you click **Onar** (Repair)", ("GizlilikOzeti", "sizin başlattığınız indirmeler"),
+     ("GizlilikOzeti", "downloads you start yourself")),
+    ("at the end of setup or a package update", ("GizlilikOzeti", "kurulum ve paketleri değiştiren güncellemeler"),
+     ("GizlilikOzeti", "setup and updates that change its packages")),
     ("Only when you click **Hızlandırmayı etkinleştir**", ("GizlilikOzeti", "sizin başlattığınız indirmeler"),
      ("GizlilikOzeti", "downloads you start yourself")),
     ("Only when you click **Hata raporu gönder**", ("GizlilikOzeti", "Hata raporu otomatik gönderilmez"),
@@ -251,10 +256,13 @@ class InstallerSummaryTests(unittest.TestCase):
         # 3) NVIDIA kartta PyTorch kartı kullanamazsa açılışta download.pytorch.org.
         duzelt = bat.split('call :durum 6 "Ekran karti dogrulaniyor"')[1].split("\n:gpu_fix_isaretle\n")[0]
         self.assertIn("hizlandirma.py --cuda-dogrula", duzelt)
-        self.assertIn('call :kilitli_kur "kilit\\torch-%CUDA_ETIKET%.txt"', duzelt)
+        self.assertIn('"%PYEXE%" onarim.py --onar %CUDA_ETIKET%', duzelt)  # kilitli indirme: onarim.kilit_yolu
         self.assertIn("--index-url https://download.pytorch.org/whl/cu130",
                       (ROOT / "kilit" / "torch-cu130.txt").read_text(encoding="utf-8"))
-        self.assertIn("once more at start if the installed PyTorch cannot use the card | `download.pytorch.org`", policy)
+        self.assertIn("at most twice more at start if the installed PyTorch cannot use the card | `download.pytorch.org`",
+                      policy)
+        self.assertIn("When you click **Onar** (Repair)", policy)
+        self.assertIn("**Onar**'a basınca", policy)
 
 
 if __name__ == "__main__":

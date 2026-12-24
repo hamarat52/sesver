@@ -195,6 +195,10 @@ Kullanıcı bir hata mesajı yapıştırırsa veya ekranda gördüğünü anlat�
 - Sebep: Model çok bellek kullanır (yaklaşık 9 GB). 8 GB RAM'de bu donanım önerilmez.
 - Çözüm: SesVer'i Ctrl+C ile durdur, diğer ağır uygulamaları ve tarayıcı sekmelerini kapat, daha kısa metinle tekrar dene. 8 GB RAM'li bilgisayarda kullanım önerilmez; dürüstçe söyle.
 
+**10a. "Ses üretilemiyor. Gerekli dosyaların bir bölümü eksik ya da bozuk" / `OSError: [WinError 126] ... torch\lib\...`**
+- Sebep: PyTorch'un dosyaları eksik ya da bozuk (yarım kalan kurulum, dolan disk ya da dosya silen bir virüs tarayıcısı olabilir). Sürüm kaydı yerinde durduğu için `pip install` "already satisfied" deyip düzeltmez.
+- Çözüm: SesVer'i aç, üstteki şeritte **Onar**'a bas (1.4.6 ve sonrası). Şerit yer olmadığını söylüyorsa yazan kadar yer aç ya da **İşlemci sürümünü kur**'a bas. SesVer açılmıyorsa aynı onarım, SesVer klasöründe: `python-embed\python.exe onarim.py --onar`.
+
 **10b. RTX 50 serisi (veya başka yeni) ekran kartıyla ses üretimi hep başarısız oluyor**
 - Belirti: Kurulum biter, SesVer açılır, ama **Üret**'e her basışta "Üretim başarısız" hatası alınır; genelde mesajda `CUDA çekirdeği bu kartta yok` ya da günlükte (`sesver_log.txt`) `no kernel image is available for execution on the device` yazar.
 - Sebep: Ekran kartının mimarisi (ör. RTX 50 serisi / Blackwell, "sm_120") kurulu PyTorch derlemesinden daha yeni. `torch.cuda.is_available()` yine de "evet" der (sürücü ve bağlam çalışıyor) ama o derlemede bu kart için derlenmiş bir çekirdek yoktur; ilk gerçek işlemde patlar. Güncel SesVer artık kurulumda gerçek bir GPU işlemiyle bunu önceden sınar ve çalışma anında otomatik olarak işlemciye (CPU) düşer; eski bir sürümdeyse veya düşüş olmadıysa aşağıdakini dene.

@@ -156,6 +156,38 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(hr.classify_error("KeyError: 'abc'")[1], "KeyError")
         self.assertEqual(hr.classify_error("CUDA error: no kernel image is available")[0], "cuda_kernel")
 
+    def test_windows_memory_errors(self):
+        """1.4.6: 1455 (sayfalama dosyası) ve 1450 (sistem kaynağı) bellek hatasıdır, PyTorch yolunda da."""
+        for metin in ("[WinError 1455] Disk belleği dosyası bu işlemin tamamlanması için çok küçük. Error loading "
+                      '"C:\\x\\torch\\lib\\torch_cpu.dll" or one of its dependencies.',
+                      "[WinError 1450] Insufficient system resources exist to complete the requested service",
+                      "The paging file is too small for this operation to complete. (os error 1455)"):
+            self.assertEqual(hr.classify_error(OSError(metin))[0], "ram", metin)
+        self.assertNotEqual(hr.classify_error(OSError("[WinError 14550] x"))[0], "ram")
+
+    def test_broken_pytorch_is_named_without_class_name(self):
+        dll = (r'[WinError 126] Belirtilen modül bulunamadı. Error loading "C:\Users\x\python-embed\Lib\site-packages'
+               r'\torch\lib\caffe2_nvrtc.dll" or one of its dependencies.')
+        for exc in (OSError(dll), RuntimeError(f"EMA modeli yüklenemedi: OSError: {dll}"),
+                    ModuleNotFoundError("No module named 'torch'"),
+                    ImportError("dlopen(/x/site-packages/torch/_C.so, 0x0002): Library not loaded: @rpath/libc10.dylib")):
+            kod, neden = hr.classify_error(exc)
+            self.assertEqual(kod, "torch", exc)
+            self.assertNotRegex(neden, "OSError|WinError|PyTorch")
+        self.assertNotEqual(hr.classify_error(ModuleNotFoundError("No module named 'torchcodec'"))[0], "torch")
+
+    def test_unreadable_downloaded_model_is_not_a_download_error(self):
+        kok = r"C:\Users\x\.cache\huggingface\hub\models--openbmb--VoxCPM2"
+        for exc in (OSError(22, "Invalid argument", kok + r"\snapshots\32279eff\config.json"),
+                    PermissionError(13, "Permission denied", "/Users/x/.cache/huggingface/hub/models--openbmb--VoxCPM2/blobs/ab12"),
+                    RuntimeError("Error while deserializing header: incomplete metadata")):
+            self.assertEqual(hr.classify_error(exc)[0], "model", exc)
+        # Gerçek indirme hataları bugünkü gibi: ağ belirtisi varsa ya da yazılan dosya indirmenin kendisiyse.
+        for exc in (OSError(22, "Invalid argument", kok + r"\blobs\ab12.incomplete"),
+                    ConnectionError(f"HTTPSConnectionPool(host='huggingface.co'): Max retries exceeded ({kok}\\snapshots\\a)"),
+                    RuntimeError("Couldn't reach huggingface to download the file")):
+            self.assertEqual(hr.classify_error(exc)[0], "download", exc)
+
     def test_chained_cause_is_used_and_reason_is_translated(self):
         try:
             try:

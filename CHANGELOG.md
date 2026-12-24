@@ -1,5 +1,14 @@
 # Değişiklikler
 
+## 1.4.6 (2026-12-25)
+
+- Bozuk kurulum artık SesVer'in içinden düzelir: ses üretimi için gereken bileşen (PyTorch) açılamıyorsa her sekmenin üstünde bunu düz dille söyleyen bir şerit ve **Onar** düğmesi çıkar. Onar bileşeni yeniden indirir, SHA-256 kilidiyle doğrular, baştan kurar ve yeni bir süreçte gerçekten açıldığını sınar. Eskiden yalnız "OSError" görünüyordu.
+- Onarımdan önce boş disk ölçülür; yetmiyorsa gereken ve olan miktar yazılır, hiçbir şey indirilmez. Ekran kartı sürümü kurulamazsa işlemci sürümüne geçiş önerilir. Onarım yarıda kesilirse SesVer yine açılır ve önceki dosyalar geri konur.
+- Windows kurulumu: indirmeden önce boş disk ölçülür, yer yoksa yarım kurulum bırakılmaz. Ekran kartı sürümüne yer yetmiyorsa işlemci sürümü kurulur. Yarım kalan ekran kartı kurulumunun kalıntıları işlemci sürümünden önce temizlenir. PyTorch gerçekten açılmadan kurulum "tamam" sayılmaz. Sağlam kurulumda ek indirme yoktur.
+- Doğru hata iletileri: Windows'un "sayfalama dosyası çok küçük" ve "sistem kaynağı yetersiz" hataları bellek yetersizliği olarak söylenir. İnmiş ama okunamayan model dosyası için artık internet suçlanmaz; ne yapılacağı ve model klasörünün yeri yazılır.
+- **TXT / CSV yükle** sağ üstte, her ekranda: tek tıkla kuyruğa toplu ekleme penceresi açılır. Ekledikten sonra Kuyruk ve **Başlat** görünür. Kuyruk ekranındaki giriş de duruyor.
+- Ses Oluştur ilk açıldığında boş aday kartları, oynatıcılar ve işe yaramayan düğmeler görünmez; her aday hazır olunca kartı gelir.
+
 ## 1.4.5 (2026-12-05)
 
 - Windows'ta uygulama içinden güncelleme: SesVer'i kurulum programıyla kurduysanız yeni sürüm çıkınca **Ayarlar → Güncellemeler**'de (ve sayfanın üstündeki "Yeni sürüm var" bildiriminde) **Şimdi güncelle** düğmesi çıkar. Bastığınızda SesVer yeni kurulum dosyasını yalnız bu projenin GitHub release'inden indirir; indirme ilerlemesi görünür, **İndirmeyi durdur** ile vazgeçebilirsiniz.
