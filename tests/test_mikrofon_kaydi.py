@@ -409,7 +409,8 @@ class WindowsCiSmokeTests(unittest.TestCase):
 
         self.assertEqual(kurulumlar(":ilk_kurulum", ":kurulum_bitti"), [
             (r"kilit\pip.txt", "--no-deps"),
-            (r"kilit\torch-%CUDA_ETIKET%.txt", "--no-deps"),
+            # 1.4.6: 2-2,6 GB'lık paketin ikinci kopyası pip önbelleğine yazılmasın (az disk).
+            (r"kilit\torch-%CUDA_ETIKET%.txt", "--no-deps --no-cache-dir"),
             (r"kilit\torch-pypi.txt", "--no-deps"),
             (r"kilit\voxcpm.txt", "--no-deps"),
             ("%TEMEL_KILIT%", ""),
@@ -441,8 +442,10 @@ class WindowsCiSmokeTests(unittest.TestCase):
 
     def test_release_and_existing_jobs_unchanged(self):
         self.assertEqual(self.wf["jobs"]["release"]["needs"], "build")
-        self.assertEqual(set(self.wf["jobs"]), {"build", "release", "full-launch", "mikrofon-duman"})
-        self.assertNotIn("needs", self.wf["jobs"]["mikrofon-duman"])
+        self.assertEqual(set(self.wf["jobs"]), {"build", "release", "full-launch", "mikrofon-duman",
+                                                 "onarim-duman"})
+        for ad in ("mikrofon-duman", "onarim-duman"):
+            self.assertNotIn("needs", self.wf["jobs"][ad])
 
     def test_tool_uses_only_the_standard_library(self):
         # Kilitli Windows paket listesinde WebSocket kütüphanesi yok; araç ek paket istememeli.
