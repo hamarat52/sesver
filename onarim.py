@@ -301,6 +301,14 @@ def _tam_kurulu(site, ad):
     return (site / ad).is_dir() and any((d / "RECORD").is_file() for d in site.glob(f"{ad}-*.dist-info"))
 
 
+def _kurulu_derleme(site=None):
+    """Tam kurulmuş torch + torchaudio'nun etiketi ("cu126", CPU) ya da None."""
+    site = Path(site or site_dizini())
+    if not all(_tam_kurulu(site, ad) for ad in _KAYITLAR):
+        return None
+    return (kayitli_surum(site) or "").partition("+")[2] or CPU
+
+
 def yarimi_geri_al(site, onek, bekle=1.0):
     """Taşıma ya da kurulum sırasında süreç öldüyse eski torch'u (sürüm kaydıyla) geri koyar; yeni
     kopya tamamsa dokunmaz. Çağıran ``_tek_onarim`` kilidini tutar."""
@@ -667,7 +675,7 @@ def _cli(argv=None):
     4 torch açılmıyor, 5 kurulamadı ama önceki kurulum yerinde.
 
     --dogrula: 0/4. --onar: açılmıyorsa onarır, ekran kartı sürümü olmazsa işlemci sürümü; 0/4.
-    --onar <etiket>: o derlemeyi kurar; 0/3/4/5. --disk-yeter <etiket>: 0/3. --temizle: yarım
+    --onar <etiket>: o derlemeyi kurar; 0/3/4/5. --disk-yeter <etiket>: 0 (yer var ya da zaten kurulu)/3. --temizle: yarım
     kalmış torch dosyalarını (pip kaydında olmayanlar dahil) siler; 0."""
     argv = sys.argv[1:] if argv is None else argv
     komut, ek = (argv + ["", ""])[:2]
@@ -687,6 +695,10 @@ def _cli(argv=None):
         etiket = ek or onarim_etiketi()
         return _cli_onar([etiket] if etiket == CPU else [etiket, CPU])
     if komut == "--disk-yeter" and ek in BOYUT:
+        # Bu derleme zaten kuruluysa indirilecek bir şey yok: yarıda kalan kurulum sürerken çalışan
+        # ekran kartı sürümü "yer yok" diye işlemci sürümüyle değiştirilmesin.
+        if _kurulu_derleme() == ek:
+            return 0
         try:
             yer_denetle(ek)
         except OnarimHatasi as exc:

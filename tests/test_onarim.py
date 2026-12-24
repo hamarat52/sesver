@@ -341,6 +341,14 @@ class CliTests(_Ortam):
         self.assertIn("en az 7 GB gerekir, 3.7 GB bos", metin)
         metin.encode("ascii")
 
+    def test_zaten_kurulu_derleme_icin_yer_aranmaz(self):
+        """Yarıda kalan kurulum az yerle sürerken çalışan ekran kartı sürümü işlemciye düşürülmez."""
+        self.kur(self.cuda, self.audio_cuda)
+        self.assertEqual(self.cli("--disk-yeter", "cu126", bos=3.7)[0], 0)
+        self.assertEqual(self.cli("--disk-yeter", "cu128", bos=3.7)[0], 3)
+        next(self.site.glob("torch-*.dist-info/RECORD")).unlink()  # kurulumu bitmemiş
+        self.assertEqual(self.cli("--disk-yeter", "cu126", bos=3.7)[0], 3)
+
     def test_onar_ekran_karti_olmazsa_islemciye_gecer(self):
         """Ölçüt A4 (başlatıcı): ekran kartı sürümü kurulamaz, işlemci sürümü kurulur."""
         cagrilar = []
