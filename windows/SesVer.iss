@@ -194,6 +194,9 @@ turkish.OrtamBitirBaslikEksik=SesVer kuruldu, ilk hazırlık tamamlanamadı
 english.OrtamBitirBaslikEksik=SesVer is installed, but first-time setup did not finish
 turkish.OrtamHataMetni=İlk hazırlık şu adımda durdu: %1%n%nİnternet bağlantınızı kontrol edip masaüstündeki ya da Başlat menüsündeki SesVer simgesine çift tıklayın; kurulum kaldığı yerden devam eder.%n%nSorun sürerse kurulum_log_paylas.txt dosyasını hermes.agent.hamarat@gmail.com adresine gönderin. Bu kopyada ev klasörü yollarınız gizlidir; Günlüğü aç ile içine bakabilirsiniz.%n%nDosya: %2
 english.OrtamHataMetni=First-time setup stopped at this step: %1%n%nCheck your internet connection, then double-click the SesVer icon on the desktop or in the Start menu; setup resumes where it left off.%n%nIf the problem persists, send the kurulum_log_paylas.txt file to hermes.agent.hamarat@gmail.com. Your home folder paths are hidden in this copy; use Open log to look inside.%n%nFile: %2
+; Disk yetmedi: internet suçlanmaz, gereken (%1) ve olan (%2) GB yazılır.
+turkish.OrtamYerMetni=İlk hazırlık için disk alanı yetmiyor: en az %1 GB gerekir, %2 GB boş.%n%nSesVer'in kurulu olduğu diskte yer açıp masaüstündeki ya da Başlat menüsündeki SesVer simgesine çift tıklayın; kurulum kaldığı yerden devam eder.
+english.OrtamYerMetni=There isn't enough disk space for first-time setup: at least %1 GB is needed, %2 GB is free.%n%nFree up space on the drive where SesVer is installed, then double-click the SesVer icon on the desktop or in the Start menu; setup resumes where it left off.
 turkish.OrtamIptalMetni=İlk hazırlık durduruldu.%n%nMasaüstündeki ya da Başlat menüsündeki SesVer simgesine çift tıkladığınızda kurulum kaldığı yerden devam eder.%n%nAyrıntılar: %1
 english.OrtamIptalMetni=First-time setup was stopped.%n%nDouble-click the SesVer icon on the desktop or in the Start menu and setup resumes where it left off.%n%nDetails: %1
 ; Ev klasörü yolları gizlenmiş kopya yazılamadıysa: dosya gösterilmez ve istenmez (ham günlük asla).
@@ -1474,9 +1477,30 @@ begin
   end;
 end;
 
+// Başlatıcının "Disk alani yetersiz - en az X GB gerekir, Y GB bos" satırından X ve Y'yi alır.
+function YerYetersizMi(Adim: String; var Gereken, Bos: String): Boolean;
+var
+  P: Integer;
+begin
+  Result := False;
+  if Pos('Disk alani yetersiz - en az ', Adim) <> 1 then
+    Exit;
+  Delete(Adim, 1, Length('Disk alani yetersiz - en az '));
+  P := Pos(' GB gerekir, ', Adim);
+  if P = 0 then
+    Exit;
+  Gereken := Copy(Adim, 1, P - 1);
+  Delete(Adim, 1, P - 1 + Length(' GB gerekir, '));
+  P := Pos(' GB bos', Adim);
+  if P = 0 then
+    Exit;
+  Bos := Copy(Adim, 1, P - 1);
+  Result := True;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 var
-  Metin, Gunluk: String;
+  Metin, Gunluk, Gereken, Bos: String;
   Fark: Integer;
 begin
   if CurPageID = GuncellemeSayfasi.ID then
@@ -1490,7 +1514,9 @@ begin
   // Maskeli kopya yazılamadıysa metin dosya göstermez/istemez ve "Günlüğü aç" gizli kalır.
   if OrtamSonuc = osHata then
   begin
-    if Gunluk <> '' then
+    if YerYetersizMi(OrtamHataAdimi, Gereken, Bos) then
+      Metin := FmtMessage(CustomMessage('OrtamYerMetni'), [Gereken, Bos])
+    else if Gunluk <> '' then
       Metin := FmtMessage(CustomMessage('OrtamHataMetni'), [OrtamHataAdimi, Gunluk])
     else
       Metin := FmtMessage(CustomMessage('OrtamHataMetniGunluksuz'), [OrtamHataAdimi]);

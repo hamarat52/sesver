@@ -272,6 +272,21 @@ class PyTorchVeDiskTests(unittest.TestCase):
         self.assertIn("Disk alani yetersiz - en az %~2 GB gerekir, %SV_BOS_GB% GB bos", yer)
         self.assertIn('if "%SV_BOS_MB%"=="" exit /b 0', yer)  # ölçülemezse engellemez
 
+    def test_sihirbaz_az_diskte_interneti_suclamaz(self):
+        """Sihirbaz, bat'ın yazdığı yer satırını tanır; iki dilde gereken ve olan GB ile kendi iletisini gösterir."""
+        iss = ISS_YOLU.read_text(encoding="utf-8-sig")
+        islev = iss.split("function YerYetersizMi(")[1].split("\nend;")[0]
+        sablon = re.search(r'set "ADIM=(Disk alani yetersiz[^"]+)"', self.bat)
+        satir = sablon.group(1).replace("%~2", "2.5").replace("%SV_BOS_GB%", "0.9")
+        parcalar = list(dict.fromkeys(re.findall(r"Pos\('([^']+)'", islev)))
+        self.assertEqual(satir, f"{parcalar[0]}2.5{parcalar[1]}0.9{parcalar[2]}")
+        for dil in ("turkish", "english"):
+            metin = re.search(rf"^{dil}\.OrtamYerMetni=(.+)$", iss, re.M).group(1)
+            self.assertIn("%1 GB", metin)
+            self.assertIn("%2 GB", metin)
+            self.assertNotRegex(metin.lower(), "internet")
+        self.assertIn("if YerYetersizMi(OrtamHataAdimi, Gereken, Bos) then", iss)
+
     def test_pytorch_acilmadan_isaret_yazilmaz(self):
         b = self.bat
         ilk = b.split("\n:ilk_kurulum\n")[1].split("\n:kurulum_bitti\n")[0]
