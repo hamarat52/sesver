@@ -4280,6 +4280,8 @@ def _design_subtab(lib, tabs):
     # sürerken diğeri beklemeye girer, model aynı anda iki iş görmez.
     ortak = dict(concurrency_limit=1, concurrency_id="sv-adaylar", show_progress="full", show_progress_on=[d_status])
     gorunur = [cand_grid, *cand_card, seed_note, more, change, stop]
+    durdu = gr.State(False)
+    stopped_msg = t("Durduruldu. Çalışmakta olan aday bitene kadar model meşgul kalabilir.")
 
     def gorunum(adaylar, suruyor=False):
         """Yalnız sesi hazır adayın kartı; "Durdur" üretim sürerken, öbür düğmeler en az bir aday varken."""
@@ -4295,17 +4297,19 @@ def _design_subtab(lib, tabs):
         for cikti in design_candidates(tarif_, text_, quality_, seed1, seed2, seed3, seed4, cands_, cins_, yas_,
                                        kullanim_, perde_, ton_, doku_, hiz_, enerji_, progress=progress):
             yeni = gorunum(cikti[9], suruyor=True)
-            yield (*cikti, *(yeni if yeni != son else (gr.update(),) * len(gorunur)))
+            # durdu yalnız başta sıfırlanır: "Durdur"dan sonra geç gelen bir çıktı onu geri almasın.
+            yield (*cikti, *(yeni if yeni != son else (gr.update(),) * len(gorunur)), gr.update() if son else False)
             son = yeni
 
     def bitince(event):
-        """Üretim bitti ya da hata verdi: "Durdur" gider, kartlar üretilen adaylara göre kalır."""
-        event.then(gorunum, inputs=cands, outputs=gorunur, queue=False, show_progress="hidden",
-                   api_visibility="private")
+        """Üretim bitti ya da hata verdi: "Durdur" gider, kartlar üretilen adaylara göre kalır. İptalle aynı
+        anda yola çıkmış son çıktı "Durduruldu" iletisini ezmiş olabilir; durdurulduysa yeniden yazılır."""
+        event.then(lambda c, d: (stopped_msg if d else gr.update(), *gorunum(c)), inputs=[cands, durdu],
+                   outputs=[d_status, *gorunur], queue=False, show_progress="hidden", api_visibility="private")
         return event
 
     run_args = dict(fn=dene, inputs=[tarif, sample, quality, *cand_seed, cands, *selections],
-                    outputs=[*cand_audio, *cand_label, d_status, cands, save_group, picked, *gorunur],
+                    outputs=[*cand_audio, *cand_label, d_status, cands, save_group, picked, *gorunur, durdu],
                     api_name="design_candidates", **ortak)
     # "Sesleri Dene": kutulardaki seed'lerle (ilk açılışta 11/22/33/44; kullanıcı değiştirdiyse onlar).
     first_run = bitince(_watch_failures(try_button.click, d_report_button, **run_args))
@@ -4329,15 +4333,14 @@ def _design_subtab(lib, tabs):
 
     regen_runs = []
     for i, rbutton in enumerate(cand_regen):
-        rbutton.click(lambda: gr.update(visible=True), outputs=stop, queue=False, show_progress="hidden",
-                      api_visibility="private")
+        rbutton.click(lambda: (gr.update(visible=True), False), outputs=[stop, durdu], queue=False,
+                      show_progress="hidden", api_visibility="private")
         regen_runs.append(bitince(_watch_failures(
             rbutton.click, d_report_button, fn=regen_fn(i),
             inputs=[tarif, sample, quality, cand_seed[i], cands, picked, *selections],
             outputs=[cand_audio[i], cand_label[i], d_status, cands, save_group, picked], **ortak)))
-    stopped_msg = t("Durduruldu. Çalışmakta olan aday bitene kadar model meşgul kalabilir.")
     change_msg = t("Seçimleri soldan değiştirip yeniden “Sesleri Dene”ye basın; kutulardaki seed'ler kullanılır.")
-    stop.click(lambda c: (stopped_msg, *gorunum(c)), inputs=cands, outputs=[d_status, *gorunur],
+    stop.click(lambda c: (stopped_msg, *gorunum(c), True), inputs=cands, outputs=[d_status, *gorunur, durdu],
                cancels=[first_run, more_run, *regen_runs], queue=False)
     change.click(lambda: (gr.update(visible=False), None, change_msg),
                  outputs=[save_group, picked, d_status], queue=False)
