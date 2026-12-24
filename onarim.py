@@ -61,6 +61,10 @@ GPU_ISARET_AD = "sesver_gpu_duzeltme_v2.txt"  # WINDOWS_BASLAT.bat GPU_FIX_MARK 
 _PAKETLER = ("torch", "torchaudio", "torchgen", "functorch")
 _KAYITLAR = ("torch", "torchaudio")
 
+# Bilgisayardaki başka bir Python'un PYTHONPATH/kullanıcı paketleri sonucu değiştirmesin (kısayol da
+# SesVer'i "-E -s" ile açar); -u: ilerleme satırları beklemeden gelsin.
+_YALITIM = ("-E", "-s", "-u")
+
 _YOKLAMA = r"""
 import json
 try:
@@ -127,7 +131,7 @@ def yokla(python=None, zaman_asimi=180, calistir=subprocess.run):
     yüklenirken sayfalama dosyası doldu) BELLEK'tir; ikisinde de onarım önerilmez.
     """
     try:
-        r = calistir([python or sys.executable, "-c", _YOKLAMA], capture_output=True, text=True,
+        r = calistir([python or sys.executable, *_YALITIM, "-c", _YOKLAMA], capture_output=True, text=True,
                      timeout=zaman_asimi, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
                      **hiz._no_window())
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -379,13 +383,14 @@ def _pip(args, gecici, satir, python=None):
     # pip'in indirirken kullandığı geçici klasör de bizim klasörümüzde: ölçülen diskte kalır,
     # yarıda kesilirse sonraki onarım siler.
     env.update(TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp))
-    cmd = [python or sys.executable, "-m", "pip", *args, "--require-hashes", "--no-deps", "--only-binary=:all:",
+    cmd = [python or sys.executable, *_YALITIM, "-m", "pip", *args, "--require-hashes", "--no-deps", "--only-binary=:all:",
            "--no-cache-dir", "--disable-pip-version-check", "--no-input"]
     global _surec
     son = []
     try:
-        proc = _surec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, **hiz._no_window())
+        proc = _surec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                                         bufsize=1, env=env, **hiz._no_window())
     except OSError as exc:
         raise OnarimHatasi("kurulum", f"{type(exc).__name__}: {exc}") from exc
     with proc:
@@ -569,7 +574,7 @@ class Onarici:
                 self._bozuk_yaz(sonuc)
                 return
             self._yaz(durum=sonuc)
-        except Exception as exc:  # noqa: BLE001 — denetim hatası üretimi engellemesin
+        except Exception as exc:  # noqa: BLE001: denetim hatası üretimi engellemesin
             self._gunluk(f"PyTorch denetlenemedi: {type(exc).__name__}: {exc}")
             self._yaz(durum=BILINMIYOR)
 
@@ -589,7 +594,7 @@ class Onarici:
         self._gunluk(f"Onarım başladı: {kilit_yolu(etiket).name}")
         try:
             surum = self._onarici(etiket, bildir)
-        except Exception as exc:  # noqa: BLE001 — her hata arayüzde bir iletiye dönüşür
+        except Exception as exc:  # noqa: BLE001: her hata arayüzde bir iletiye dönüşür
             kod = getattr(exc, "kod", "kurulum")
             self._gunluk(f"Onarım başarısız ({kod}): {exc}")
             if kod == "vc_eksik":

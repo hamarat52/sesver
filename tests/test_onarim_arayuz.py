@@ -115,6 +115,15 @@ class EngelTests(unittest.TestCase):
         self.assertNotRegex(ileti, TEKNIK)
         self.assertTrue(all(d["visible"] is False for d in dugmeler))
 
+    def test_yeniden_tara_bozuk_durumu_yeniden_sinar(self):
+        o = onarim.Onarici(denetleyici=lambda zorla=False: (onarim.SAGLAM, "2.0"))
+        o._yaz(**BOZUK)
+        tarama = ({"system": "Windows", "gpus": []}, {"version": "2.0"}, app.hiz.plan(
+            {"system": "Windows", "machine": "amd64", "gpus": [], "nvidia_smi": False}, {"version": "2.0"}))
+        with patch.object(app, "ONARICI", o), patch.object(app, "_accel_scan", return_value=tarama):
+            self.assertIn("Kurulu PyTorch", app._accel_refresh(force=True)[0])
+            self.assertFalse(app._onarim_gorunum("tr")[0])
+
     def test_calisirken_dusen_torch_yeniden_sinanir(self):
         """Açılıştaki denetim sağlam dedi ama üretim torch yüzünden düştü: şerit çıkar, ileti ona yönlendirir."""
         o = onarim.Onarici(denetleyici=lambda zorla=False: (onarim.BOZUK, "x"), etiketci=lambda: "cpu",

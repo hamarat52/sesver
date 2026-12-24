@@ -263,7 +263,7 @@ def _model_klasoru():
     try:
         from huggingface_hub.constants import HF_HUB_CACHE
         return str(Path(HF_HUB_CACHE) / ("models--" + MODEL_ID.replace("/", "--")))
-    except Exception:  # noqa: BLE001 — yalnız ileti için
+    except Exception:  # noqa: BLE001: yalnız ileti için
         return "~/.cache/huggingface/hub"
 
 
@@ -5242,6 +5242,8 @@ def _accel_refresh(force=False):
         return _accel_block_reason(), gizle, gizle, gizle
 
     ONARICI.bekle()
+    if force and ONARICI.bozuk():
+        ONARICI.denetle_simdi()  # "Yeniden tara": dosya karantinadan geri gelmiş olabilir
     if ONARICI.bozuk() or ONARICI.suruyor():
         return onarimda()
     scan = _accel_scan(force)
@@ -5680,6 +5682,8 @@ def _settings_tab():
         # Tarama (~3 sn) sürerken Gradio'nun ham "processing | 2.1s" sayacı yerine (1.4.1 ilkesi: ham
         # ilerleme satırı gösterilmez) kısa, çevrilmiş bir durum. Önbellekteki tarama anında döner (ileti
         # yanıp sönmesin); kurulum sürerken durum iletisine dokunulmaz.
+        if not force and (ONARICI.bozuk() or ONARICI.suruyor()):
+            return _accel_block_reason(lang)
         if _accel["busy"] or (not force and _accel["scan"] is not None):
             return gr.update()
         return scanning_msg
