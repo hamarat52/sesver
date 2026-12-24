@@ -204,7 +204,7 @@ def exc_line(exc):
 
 
 _NET_MARKERS = (
-    "huggingface", "hf_hub", "localentrynotfounderror", "offlinemodeisenabled", "repositorynotfounderror",
+    "huggingface.co", "hfhubhttperror", "hf_hub", "localentrynotfounderror", "offlinemodeisenabled", "repositorynotfounderror",
     "connectionerror", "connecterror", "max retries exceeded", "getaddrinfo", "name or service not known",
     "nodename nor servname", "temporary failure in name resolution", "name resolution", "sslerror",
     "certificate verify failed", "readtimeout", "connecttimeout", "remotedisconnected", "urlerror",
@@ -212,10 +212,29 @@ _NET_MARKERS = (
 )
 
 
+# Windows'un "bellek yetmedi" hataları: 1455 = sayfalama dosyası çok küçük, 1450 = sistem kaynağı yok.
+# safetensors (Rust) aynı hatayı "(os error 1455)" diye yazar.
+_WIN_BELLEK = re.compile(r"\b(?:winerror|os error) (?:1455|1450)\b")
+# İnmiş ses modeli dosyasının önbellekteki yolu. ".incomplete"/".lock" indirmenin kendi dosyalarıdır.
+_MODEL_YOLU = re.compile(r"models--[\w.-]+[\\/]+(?:snapshots|blobs|refs)[\\/][^\n'\"]*")
+# PyTorch'un kendisi açılamıyor: DLL yüklenemedi ya da paket eksik.
+_TORCH_ACILMIYOR = re.compile(
+    r"error loading [^\n]*[\\/]torch[\\/]+lib[\\/]|no module named ['\"]torch(?:['\".])|"
+    r"(?:dll load failed|cannot import name|undefined symbol|library not loaded)[^\n]*\btorch\b|"
+    r"importerror: [^\n]*[\\/]torch[\\/]")
+
+
+def _model_dosyasi_okunamadi(low):
+    """İnmiş model dosyası okunamıyor mu (indirme sorunu değil)?"""
+    if "safetensorerror" in low or "error while deserializing header" in low or "pytorchstreamreader failed" in low:
+        return True
+    return any(not m.group(0).rstrip().endswith((".incomplete", ".lock")) for m in _MODEL_YOLU.finditer(low))
+
+
 def classify_error(exc_or_text):
     """(kod, kullanıcıya gösterilecek kısa neden) — neden arayüz dilindedir.
 
-    Kodlar: cuda_kernel, cuda_oom, gpu_oom, ram, disk, download, other.
+    Kodlar: cuda_kernel, cuda_oom, gpu_oom, ram, disk, torch, download, model, other.
     """
     raw = _exc_text(exc_or_text)
     low = raw.casefold()
@@ -228,11 +247,19 @@ def classify_error(exc_or_text):
     if "mps backend out of memory" in low or "outofmemoryerror" in low:
         return "gpu_oom", t("ekran kartı belleği yetersiz")
     if "memoryerror" in low or "defaultcpuallocator" in low or "bad_alloc" in low \
-            or "not enough memory" in low or "alloc_cpu" in low or "cannot allocate memory" in low:
+            or "not enough memory" in low or "alloc_cpu" in low or "cannot allocate memory" in low \
+            or _WIN_BELLEK.search(low):
         return "ram", t("bellek (RAM) yetersiz")
     if "no space left on device" in low or "errno 28" in low or "not enough space on the disk" in low:
         return "disk", t("disk alanı yetersiz")
+    if _TORCH_ACILMIYOR.search(low):
+        return "torch", t("ses üretim bileşeni açılamıyor")
     if any(m in low for m in _NET_MARKERS):
+        return "download", t("model indirilemedi (internet bağlantısını kontrol edin)")
+    # Yalnız önbellek yolunda "huggingface" geçmesi indirme hatası değildir (1.4.6): dosya inmiş, okunamıyor.
+    if _model_dosyasi_okunamadi(low):
+        return "model", t("inmiş ses modeli dosyası okunamıyor")
+    if "huggingface" in low:
         return "download", t("model indirilemedi (internet bağlantısını kontrol edin)")
     return "other", _class_name(exc_or_text)
 

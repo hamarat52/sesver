@@ -78,6 +78,7 @@ REM proxy-tools (PyPI'de yalniz kaynak paketi var), o da hash'li kurulan setupto
 REM --no-build-isolation derlenir (izole derleme ortami pip'te hash denetimsiz inerdi).
 set "KILIT_PIP=--require-hashes --only-binary=:all: --no-binary=proxy-tools --no-build-isolation --disable-pip-version-check --no-warn-script-location"
 set "SV_HASH_HATASI=0"
+set "SV_DISK_HATASI=0"
 set "TEMEL_KILIT="
 set "TORCH_KILIT=kilit\torch-pypi.txt"
 set "PYEXE="
@@ -90,6 +91,11 @@ echo [UYARI] python-embed klasorundeki Python calismiyor; silinip yeniden indiri
 rd /s /q "python-embed" >nul 2>nul
 :embed_yok
 if exist ".venv\Scripts\python.exe" if exist ".venv\sesver_kurulum_tamam.txt" goto :venv_kullan
+REM Bos yer hicbir sey indirilmeden olculur: yarim kurulum birakilmaz. Islemci surumunun
+REM tamami (Python + PyTorch + paketler) olculen 1,9 GB; paylariyla 2,5 GB istenir. Ekran
+REM karti surumunun yeri etiket belli olunca ayrica olculur (onarim.py --disk-yeter).
+call :yer_yeter 2560 "2.5"
+if errorlevel 1 goto :hata
 call :durum 1 "Python indiriliyor"
 call :embed_kur
 if not errorlevel 1 goto :embed_kullan
@@ -240,6 +246,8 @@ set SV_EK=%SV_KISIT%
 call :kilitli_kur "%TEMEL_KILIT%"
 if errorlevel 1 goto :esitle_hata
 del "%MARK%.kisit" >nul 2>nul
+call :torch_dogrula
+if errorlevel 1 goto :torch_acilmiyor
 move /y "%MARK%.yeni" "%MARK%" >nul
 if errorlevel 1 goto :hata
 echo Paket esitleme tamamlandi.
@@ -259,6 +267,12 @@ goto :baslat
 :ilk_kurulum
 echo Ilk kurulum yapiliyor - bu sadece bir kere calisir...
 call :durum 2 "pip hazirlaniyor"
+REM Python zaten varsa (yarida kalmis kurulum) kalan paketler icin yer olculur.
+if exist "python-embed\Lib\site-packages\torch" goto :ilk_yer_tamam
+if exist ".venv\Lib\site-packages\torch" goto :ilk_yer_tamam
+call :yer_yeter 2048 "2"
+if errorlevel 1 goto :hata
+:ilk_yer_tamam
 set "ADIM=paket kilidi secimi"
 call :kilit_sec
 if errorlevel 1 goto :hata
@@ -285,14 +299,28 @@ set "CUDA_ETIKET="
 for /f "usebackq delims=" %%T in (`"%PYEXE%" hizlandirma.py --onerilen-etiket 2^>nul`) do set "CUDA_ETIKET=%%T"
 if "%CUDA_ETIKET%"=="" goto :gpu_etiket_yok
 if not exist "kilit\torch-%CUDA_ETIKET%.txt" goto :gpu_kilit_yok
+REM Ekran karti surumu 7-7,5 GB bos yer ister. Yetmiyorsa indirilmez (disk dolar, PyTorch
+REM yarim kalir); gereken ve olan miktar yazilir, islemci surumuyle devam edilir.
+"%PYEXE%" onarim.py --disk-yeter %CUDA_ETIKET%
+if errorlevel 4 goto :gpu_yer_var
+if errorlevel 3 goto :gpu_yer_yok
+:gpu_yer_var
 call :durum 4 "PyTorch kuruluyor (%CUDA_ETIKET%)"
 echo CUDA destekli PyTorch kuruluyor: %CUDA_ETIKET%
 set "ADIM=CUDA destekli PyTorch kurulumu (kilit\torch-%CUDA_ETIKET%.txt)"
+REM --no-cache-dir: pip 2-2,6 GB'lik paketin ikinci kopyasini onbellegine yazmasin.
+set "SV_EK=--no-deps --no-cache-dir"
 call :kilitli_kur "kilit\torch-%CUDA_ETIKET%.txt"
 if not errorlevel 1 goto :gpu_bitti
 REM Ozet tutmadiysa durulur; ag hatasi gibi diger durumlarda eskisi gibi CPU'ya gecilir.
 if "%SV_HASH_HATASI%"=="1" goto :hata
 echo CUDA PyTorch kurulumu basarisiz oldu, CPU surumune devam edilecek.
+REM pip yarida kalan kurulumun dosyalarini her zaman geri almaz. Ustune CPU surumu kurulursa
+REM torch\lib'de sahipsiz CUDA DLL'leri kalir ve PyTorch hic acilmaz (WinError 126).
+"%PYEXE%" onarim.py --temizle
+goto :torch_islemci
+:gpu_yer_yok
+echo Ekran karti surumu icin yer acarsaniz sonraki acilista yeniden denenir.
 goto :torch_islemci
 :gpu_kilit_yok
 echo [UYARI] %CUDA_ETIKET% icin PyTorch kilidi yok, CPU surumune devam edilecek.
@@ -321,6 +349,8 @@ set "ADIM=paket kurulumu (%TEMEL_KILIT%)"
 set "SV_EK="
 call :kilitli_kur "%TEMEL_KILIT%"
 if errorlevel 1 goto :hata
+call :torch_dogrula
+if errorlevel 1 goto :torch_acilmiyor
 call :isaret_hesapla
 if errorlevel 1 goto :isaret_eski_bicim
 move /y "%MARK%.yeni" "%MARK%" >nul
@@ -330,6 +360,16 @@ REM Ozet yazilamadiysa eski bicim: sonraki acilis bir kez esitleme dener.
 echo tamam>"%MARK%"
 :kurulum_bitti
 echo Kurulum tamamlandi.
+goto :baslat
+
+:torch_acilmiyor
+REM PyTorch acilmiyor ve onarilamadi: isaret YAZILMAZ (kurulum tamam sayilmaz). Sihirbazda
+REM hata olarak biter; normal aciliste SesVer yine acilir, onarim pencerenin icindedir.
+del "%MARK%.yeni" >nul 2>nul
+set "ADIM=PyTorch acilamadi - virus tarayicisi bir dosyayi engellemis olabilir"
+if "%SV_YK%"=="1" goto :yk_hata
+echo [UYARI] PyTorch acilamadi; ses uretilemez. SesVer aciliyor: sayfanin ustundeki "Onar" dugmesine basin.
+goto :gpu_fix_bitti
 
 :baslat
 REM Kurulum atlanmis olsa bile (MARK zaten vardi) her acilista ucuz bir kontrol:
@@ -347,20 +387,46 @@ for %%I in ("%MARK%") do set "GPU_FIX_MARK=%%~dpIsesver_gpu_duzeltme_v2.txt"
 where nvidia-smi >nul 2>nul
 if errorlevel 1 goto :gpu_fix_bitti
 if exist "%GPU_FIX_MARK%" goto :gpu_fix_bitti
+REM Onceki denemede yer yoktu: once yalniz yere bakilir (kart sinamasi ~10 sn surer).
+set "CUDA_ETIKET="
+if exist "%GPU_FIX_MARK%.yer" set /p CUDA_ETIKET=<"%GPU_FIX_MARK%.yer"
+if "%CUDA_ETIKET%"=="" goto :gpu_fix_dogrula
+"%PYEXE%" onarim.py --disk-yeter %CUDA_ETIKET% >nul 2>nul
+if errorlevel 4 goto :gpu_fix_dogrula
+if errorlevel 3 goto :gpu_fix_bitti
+:gpu_fix_dogrula
+del "%GPU_FIX_MARK%.yer" >nul 2>nul
 call :durum 6 "Ekran karti dogrulaniyor"
 set "CUDA_ETIKET="
 "%PYEXE%" hizlandirma.py --cuda-dogrula >nul 2>nul
 if not errorlevel 1 goto :gpu_fix_isaretle
+REM PyTorch hic acilmiyorsa bu bir ekran karti ayari degil, onarim isidir: SesVer'in icinde
+REM "Onar" cikar. Burada sessizce gigabaytlarca indirme baslatilmaz.
+"%PYEXE%" onarim.py --dogrula >nul 2>nul
+if errorlevel 4 goto :gpu_fix_bitti
 echo NVIDIA ekran karti var ama PyTorch ekran kartini kullanamiyor, duzeltiliyor...
 set "CUDA_ETIKET="
 for /f "usebackq delims=" %%T in (`"%PYEXE%" hizlandirma.py --onerilen-etiket 2^>nul`) do set "CUDA_ETIKET=%%T"
 if "%CUDA_ETIKET%"=="" goto :gpu_fix_isaretle
 if not exist "kilit\torch-%CUDA_ETIKET%.txt" goto :gpu_fix_isaretle
 call :durum 6 "PyTorch ekran karti icin yeniden kuruluyor (%CUDA_ETIKET%)"
-set "SV_EK=--no-deps"
-call :kilitli_kur "kilit\torch-%CUDA_ETIKET%.txt"
-if errorlevel 1 echo [UYARI] Ekran karti icin PyTorch kurulamadi; SesVer islemciyle (CPU) calisacak.
+REM onarim.py: yer olcer, ozet kilidiyle indirir, kurar, yeni surecte acar; olmazsa calisan
+REM eski surumu geri koyar. 0 = kuruldu, 3 = yer yok, digerleri = kurulamadi.
+"%PYEXE%" onarim.py --onar %CUDA_ETIKET%
+if not errorlevel 1 goto :gpu_fix_isaretle
+echo [UYARI] Ekran karti icin PyTorch kurulamadi; SesVer islemciyle (CPU) calisacak.
+REM Basarisiz deneme "denendi" sayilmaz. Yer yoksa sonraki acilista yeniden bakilir (indirme
+REM baslamadan durur); baska nedende bir kez daha denenir, sonra her acilista indirmesin diye birakilir.
+if errorlevel 4 goto :gpu_fix_basarisiz
+if not errorlevel 3 goto :gpu_fix_basarisiz
+echo %CUDA_ETIKET%>"%GPU_FIX_MARK%.yer"
+goto :gpu_fix_bitti
+:gpu_fix_basarisiz
+if exist "%GPU_FIX_MARK%.ilk" goto :gpu_fix_isaretle
+echo %CUDA_ETIKET%>"%GPU_FIX_MARK%.ilk"
+goto :gpu_fix_bitti
 :gpu_fix_isaretle
+del "%GPU_FIX_MARK%.ilk" >nul 2>nul
 echo %CUDA_ETIKET%>"%GPU_FIX_MARK%"
 :gpu_fix_bitti
 REM Yalniz kurulum kipi: SesVer baslatilmaz (sihirbaz kisayollari ayarlar).
@@ -435,10 +501,15 @@ exit /b 0
 if "%SV_YK%"=="1" goto :yk_hata
 echo.
 echo [HATA] Kurulum adimi basarisiz oldu: %ADIM%
+if "%SV_DISK_HATASI%"=="1" goto :hata_disk
 if not "%SV_HASH_HATASI%"=="1" goto :hata_genel
 echo Indirilen bir dosyanin SHA-256 ozeti kilit dosyasindakiyle uyusmuyor - bozuk indirme
 echo ya da degistirilmis paket. Guvenlik icin kurulum durduruldu; hicbir sey calistirilmadi.
 echo Bir sure sonra WINDOWS_BASLAT.bat dosyasini tekrar calistirin; kurulum yeniden denenir.
+goto :hata_genel
+:hata_disk
+echo Hicbir sey indirilmedi. Bu diskte yer acip SesVer'i tekrar acin.
+goto :hata_son
 :hata_genel
 echo Yukaridaki hata mesajini okuyun. Internet baglantinizi kontrol edip
 echo WINDOWS_BASLAT.bat dosyasini tekrar calistirin; kurulum kaldigi yerden devam eder.
@@ -446,6 +517,7 @@ REM Kurulum ciktisi yalniz bu pencerededir (dosyaya yazilmaz) ve ev klasoru yolu
 REM (C:\Users\kullanici_adi) icerebilir: kullanicidan dosya ya da kopyala-yapistir istenmez.
 echo Sorun surerse hermes.agent.hamarat@gmail.com adresine yazin ve durdugu adimi bildirin: %ADIM%
 echo Bu penceredeki yazilari paylasacaksaniz once icindeki C:\Users\... klasor adinizi silin.
+:hata_son
 pause
 exit /b 1
 
@@ -463,6 +535,47 @@ call :durum %SV_ADIM_NO% "hata:%ADIM%"
 exit /b 1
 
 REM ================= Alt yordamlar =================
+
+:yer_yeter
+REM %1 = gereken MB, %2 = ayni miktarin GB yazisi. SesVer klasorunun diskinde yer yetmiyorsa
+REM errorlevel 1, ADIM'a gereken ve olan miktar yazilir (sihirbaz da bunu gosterir). Bos yer
+REM olculemezse (PowerShell yok/engelli) eskisi gibi devam edilir.
+set "SV_BOS_MB="
+set "SV_BOS_GB="
+del /f /q "sesver_bos.tmp" >nul 2>nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$b=(New-Object IO.DriveInfo([IO.Path]::GetPathRoot((Get-Location).ProviderPath))).AvailableFreeSpace; [Console]::WriteLine([string][math]::Floor($b/1MB)+' '+($b/1GB).ToString('0.0',[Globalization.CultureInfo]::InvariantCulture))" >"sesver_bos.tmp" 2>nul
+set "SV_BOS_SATIR="
+if exist "sesver_bos.tmp" set /p SV_BOS_SATIR=<"sesver_bos.tmp"
+del /f /q "sesver_bos.tmp" >nul 2>nul
+for /f "tokens=1,2" %%A in ("%SV_BOS_SATIR%") do set "SV_BOS_MB=%%A" & set "SV_BOS_GB=%%B"
+if "%SV_BOS_MB%"=="" exit /b 0
+if "%SV_BOS_GB%"=="" exit /b 0
+if %SV_BOS_MB% GEQ %~1 exit /b 0
+set "SV_DISK_HATASI=1"
+set "ADIM=Disk alani yetersiz - en az %~2 GB gerekir, %SV_BOS_GB% GB bos"
+exit /b 1
+
+:torch_dogrula
+REM PyTorch yeni bir surecte gercekten aciliyor mu? Acilmiyorsa bir kez onarilir (sihirbazda her
+REM seferinde). errorlevel 1 = acilmiyor. Saglam kurulumda hicbir sey indirilmez. onarim.py'nin
+REM kendisi calismazsa (cikis kodu 1-3) kurulum engellenmez.
+set "SV_ONARIM_ISARET="
+for %%I in ("%MARK%") do set "SV_ONARIM_ISARET=%%~dpIsesver_onarim_denendi.txt"
+call :durum 6 "PyTorch sinaniyor"
+"%PYEXE%" onarim.py --dogrula
+if not errorlevel 4 goto :torch_dogrula_tamam
+if "%SV_YK%"=="1" goto :torch_dogrula_onar
+if exist "%SV_ONARIM_ISARET%" exit /b 1
+:torch_dogrula_onar
+echo PyTorch acilamiyor, onariliyor...
+call :durum 6 "PyTorch onariliyor"
+"%PYEXE%" onarim.py --onar
+if not errorlevel 4 goto :torch_dogrula_tamam
+echo denendi>"%SV_ONARIM_ISARET%"
+exit /b 1
+:torch_dogrula_tamam
+del "%SV_ONARIM_ISARET%" >nul 2>nul
+exit /b 0
 
 :durum
 REM %1 = adim no, %2 = ASCII kisa metin. Yalniz kurulum kipinde kurulum_durum.txt

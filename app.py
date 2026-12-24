@@ -34,6 +34,7 @@ import i18n
 import ice_aktarma
 import kuyruk as kq
 import kuyruk_arayuz as qa
+import onarim
 import surum
 import voice_designer as vdes
 import voice_library as vlib
@@ -257,6 +258,28 @@ def _reload_model_cpu():
     return get_model()
 
 
+def _model_klasoru():
+    """İnmiş ses modelinin Hugging Face önbelleğindeki klasörü (kullanıcıya gösterilir)."""
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+        return str(Path(HF_HUB_CACHE) / ("models--" + MODEL_ID.replace("/", "--")))
+    except Exception:  # noqa: BLE001 — yalnız ileti için
+        return "~/.cache/huggingface/hub"
+
+
+def _cozumlu_ileti(entry, lang=None):
+    """Çözümü belli hataların iletisi; diğerlerinde None (genel ileti kullanılır)."""
+    if entry["code"] == "torch":
+        if ONARICI.denetle_simdi():
+            return _accel_block_reason(lang)
+        return t("Üretim başarısız: **{neden}**. SesVer'i kapatıp yeniden açın.", lang, neden=escape(entry["reason"]))
+    if entry["code"] == "model":
+        return t("Üretim başarısız: **{neden}**. Bilgisayarı yeniden başlatıp deneyin. Sürerse şu klasörü silin; "
+                 "model yeniden iner (yaklaşık {gb} GB): `{yol}`", lang, neden=escape(entry["reason"]),
+                 gb=MODEL_BOYUT_GB, yol=_model_klasoru())
+    return None
+
+
 _whisper_model = None
 _whisper_lock = Lock()
 
@@ -360,9 +383,11 @@ def generate_audio(text, reference_audio, instruction=None, prompt_text=None, pr
     # Eski çıktı, yeni istek başarısız olsa bile yeni ses sanılmasın.
     progress(0, desc=t("İstek kontrol ediliyor…"))
     yield None, None, t("İstek kontrol ediliyor…")
+    ONARICI.bekle()  # açılıştaki denetim sürüyorsa: bozuk torch bu sürece yüklenip DLL'leri kilitlemesin
     blocked = _accel_block_reason()
     if blocked:
-        # Ayarlar'dan PyTorch değişiyor/değişti: yarım ya da eski kurulumla model yüklenmesin.
+        # PyTorch bozuk, onarılıyor ya da Ayarlar'dan değişti: yarım/eski kurulumla model yüklenmesin.
+        yield None, None, blocked
         raise gr.Error(blocked)
     text = (text or "").strip()
     prompt_text = (prompt_text or "").strip() or None
@@ -464,7 +489,7 @@ def generate_audio(text, reference_audio, instruction=None, prompt_text=None, pr
         # Ayrıntı (traceback) sesver_log.txt'ye yazılır; kullanıcının metni oradan ve hata
         # raporundan silinir (hata_raporu.record_error). Kullanıcıya hatanın türü söylenir.
         entry = hata_raporu.record_error(exc, redact=private, where=log_mode or "generate")
-        yield None, None, t(
+        yield None, None, _cozumlu_ileti(entry) or t(
             "Üretim başarısız: **{neden}**. Diğer ağır uygulamaları kapatıp kısa bir metinle tekrar deneyin; "
             "bellek hatasında SesVer'i yeniden başlatın. Ayrıntı: sesver_log.txt. Sorun sürerse "
             "“Hata raporu gönder” düğmesiyle bize bildirin.", neden=escape(entry["reason"])
@@ -2282,6 +2307,12 @@ body:has(#sv-tab-ayarlar-button[aria-selected="true"]) .sv-btn.sv-top-ayarlar {
   border-radius: 14px; background: #FFF3EE !important; border: 1px solid rgba(242,92,59,.3) !important;
   align-items: center !important; gap: 8px !important; flex-wrap: wrap !important; }
 .sv-qbanner > :first-child { flex: 1 1 260px !important; font-size: .86rem; line-height: 1.45; color: var(--sv-ink-2); }
+/* 1.4.6 onarım şeridi: kuyruk bandıyla aynı görünüm; sonuç olumluysa yeşil. */
+.sv-onarim-ic b { color: var(--sv-ink); font-weight: 650; }
+.sv-onarim-ic a { color: var(--sv-coral); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+.sv-onarim-ic .sv-update-bar { margin: 8px 0 4px; }
+.sv-qbanner.sv-onarim:has(.is-ok) { background: #EFFAF3 !important; border-color: rgba(23,130,74,.25) !important; }
+body.sv-rtl .sv-onarim-ic { direction: rtl; text-align: right; }
 /* İçe aktarma önizlemesi (taslak D) */
 .sv-import { margin-bottom: 22px; }
 .sv-import-top { justify-content: space-between !important; align-items: flex-start !important; flex-wrap: nowrap !important; }
@@ -4165,18 +4196,20 @@ def _design_subtab(lib, tabs):
         with gr.Column(scale=5, min_width=300, elem_classes=["sv-side"]):
             with gr.Column(elem_classes=["sv-card"]):
                 _head(_IC_PLAY, t("Adaylar"), t("Aynı tarif ve cümle, farklı seed. Dinleyin, birini seçin."))
-                _html('<p class="sv-fine sv-seed-note">' + escape(t(
+                # 1.4.6: ilk adaya kadar yalnız durum yazısı; kart, not ve düğmeler gerektikçe gelir (gorunum).
+                seed_note = _html('<p class="sv-fine sv-seed-note">' + escape(t(
                     "Aynı tarif, aynı cümle ve aynı seed aynı sesi verir. Bir adayın seed'ini değiştirip "
-                    "“Yeniden üret”e basın; diğer adaylar değişmez.")) + "</p>")
+                    "“Yeniden üret”e basın; diğer adaylar değişmez.")) + "</p>", visible=False)
                 d_status = gr.Markdown(t("Henüz aday yok. Seçimleri yapıp “Sesleri Dene”ye basın."),
                                        elem_classes=["sv-status", "sv-cand-status"])
                 d_report_button = _report_panel(i18n.get_lang())
-                cand_audio, cand_label, cand_pick, cand_seed, cand_regen = [], [], [], [], []
+                cand_card, cand_audio, cand_label, cand_pick, cand_seed, cand_regen = [], [], [], [], [], []
                 # Aday kartları: tek sütun liste (dar panelde taşmaz). Oynatıcıda yalnız oynat/duraklat,
                 # dalga ve süre kalır (CSS: .sv-cand-audio); altta seed kutusu + Yeniden üret + Bunu seç.
-                with gr.Column(elem_classes=["sv-cgrid"]):
+                with gr.Column(visible=False, elem_classes=["sv-cgrid"]) as cand_grid:
                     for i, varsayilan in enumerate(vdes.candidate_seeds(0)):
-                        with gr.Column(min_width=0, elem_classes=["sv-cand"]):
+                        with gr.Column(min_width=0, visible=False, elem_classes=["sv-cand"]) as kart:
+                            cand_card.append(kart)
                             cand_label.append(gr.Markdown(t("Aday {n}", n=i + 1), elem_classes=["sv-cand-label"]))
                             cand_audio.append(gr.Audio(label=t("Aday {n}", n=i + 1), show_label=False,
                                                        type="filepath", interactive=False, buttons=[],
@@ -4191,10 +4224,11 @@ def _design_subtab(lib, tabs):
                                 cand_pick.append(gr.Button(t("Bunu seç"), size="sm", scale=0, min_width=0,
                                                            elem_classes=["sv-btn", "sv-mini", "sv-cand-pick"]))
                 with gr.Row(elem_classes=["sv-cand-actions"]):
-                    stop = gr.Button(t("Durdur"), size="sm", scale=0,
+                    stop = gr.Button(t("Durdur"), size="sm", scale=0, visible=False,
                                      elem_classes=["sv-btn", "sv-mini", "sv-mini-danger"])
-                    more = gr.Button(t("4 aday daha"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
-                    change = gr.Button(t("Seçimleri değiştir"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini"])
+                    more = gr.Button(t("4 aday daha"), size="sm", scale=0, visible=False, elem_classes=["sv-btn", "sv-mini"])
+                    change = gr.Button(t("Seçimleri değiştir"), size="sm", scale=0, visible=False,
+                                       elem_classes=["sv-btn", "sv-mini"])
                 with gr.Column(visible=False, elem_classes=["sv-save"]) as save_group:
                     picked_md = gr.Markdown("")
                     name = gr.Textbox(label=t("Ses adı"), placeholder=t("Örn. Gece Anlatıcısı"), max_length=60)
@@ -4245,18 +4279,45 @@ def _design_subtab(lib, tabs):
     # Tüm aday üretimleri (4 aday, 4 aday daha, tek aday yeniden üret) aynı sırayı paylaşır: biri
     # sürerken diğeri beklemeye girer, model aynı anda iki iş görmez.
     ortak = dict(concurrency_limit=1, concurrency_id="sv-adaylar", show_progress="full", show_progress_on=[d_status])
-    run_args = dict(fn=design_candidates, inputs=[tarif, sample, quality, *cand_seed, cands, *selections],
-                    outputs=[*cand_audio, *cand_label, d_status, cands, save_group, picked], **ortak)
+    gorunur = [cand_grid, *cand_card, seed_note, more, change, stop]
+
+    def gorunum(adaylar, suruyor=False):
+        """Yalnız sesi hazır adayın kartı; "Durdur" üretim sürerken, öbür düğmeler en az bir aday varken."""
+        var = [str(i) in (adaylar or {}) for i in range(4)]
+        dolu = any(var)
+        return tuple(gr.update(visible=v) for v in (dolu, *var, dolu, dolu and not suruyor, dolu and not suruyor,
+                                                    suruyor))
+
+    # Açık parametreler (*args değil): Gradio gr.Progress'i parametre sırasına göre yerleştirir (regen_fn gibi).
+    def dene(tarif_, text_, quality_, seed1, seed2, seed3, seed4, cands_, cins_, yas_, kullanim_, perde_, ton_,
+             doku_, hiz_, enerji_, progress=gr.Progress()):
+        son = None
+        for cikti in design_candidates(tarif_, text_, quality_, seed1, seed2, seed3, seed4, cands_, cins_, yas_,
+                                       kullanim_, perde_, ton_, doku_, hiz_, enerji_, progress=progress):
+            yeni = gorunum(cikti[9], suruyor=True)
+            yield (*cikti, *(yeni if yeni != son else (gr.update(),) * len(gorunur)))
+            son = yeni
+
+    def bitince(event):
+        """Üretim bitti ya da hata verdi: "Durdur" gider, kartlar üretilen adaylara göre kalır."""
+        event.then(gorunum, inputs=cands, outputs=gorunur, queue=False, show_progress="hidden",
+                   api_visibility="private")
+        return event
+
+    run_args = dict(fn=dene, inputs=[tarif, sample, quality, *cand_seed, cands, *selections],
+                    outputs=[*cand_audio, *cand_label, d_status, cands, save_group, picked, *gorunur],
+                    api_name="design_candidates", **ortak)
     # "Sesleri Dene": kutulardaki seed'lerle (ilk açılışta 11/22/33/44; kullanıcı değiştirdiyse onlar).
-    first_run = _watch_failures(try_button.click, d_report_button, **run_args)
+    first_run = bitince(_watch_failures(try_button.click, d_report_button, **run_args))
 
     def next_seeds(b):
         b = int(b or 0) + 1
         return (b, *map(str, vdes.candidate_seeds(b)))
 
     # "4 aday daha": kutulara sıradaki varsayılan seed'ler yazılır (55/66/77/88 …), sonra 4 aday üretilir.
-    more_run = _watch_failures(more.click(next_seeds, inputs=batch, outputs=[batch, *cand_seed], queue=False).then,
-                               d_report_button, **run_args)
+    more_run = bitince(_watch_failures(
+        more.click(next_seeds, inputs=batch, outputs=[batch, *cand_seed], queue=False).then,
+        d_report_button, **run_args))
 
     def regen_fn(i):
         # Açık parametreler (*args değil): Gradio gr.Progress'i parametre sırasına göre yerleştirir.
@@ -4268,13 +4329,16 @@ def _design_subtab(lib, tabs):
 
     regen_runs = []
     for i, rbutton in enumerate(cand_regen):
-        regen_runs.append(_watch_failures(
+        rbutton.click(lambda: gr.update(visible=True), outputs=stop, queue=False, show_progress="hidden",
+                      api_visibility="private")
+        regen_runs.append(bitince(_watch_failures(
             rbutton.click, d_report_button, fn=regen_fn(i),
             inputs=[tarif, sample, quality, cand_seed[i], cands, picked, *selections],
-            outputs=[cand_audio[i], cand_label[i], d_status, cands, save_group, picked], **ortak))
+            outputs=[cand_audio[i], cand_label[i], d_status, cands, save_group, picked], **ortak)))
     stopped_msg = t("Durduruldu. Çalışmakta olan aday bitene kadar model meşgul kalabilir.")
     change_msg = t("Seçimleri soldan değiştirip yeniden “Sesleri Dene”ye basın; kutulardaki seed'ler kullanılır.")
-    stop.click(lambda: stopped_msg, outputs=d_status, cancels=[first_run, more_run, *regen_runs], queue=False)
+    stop.click(lambda c: (stopped_msg, *gorunum(c)), inputs=cands, outputs=[d_status, *gorunur],
+               cancels=[first_run, more_run, *regen_runs], queue=False)
     change.click(lambda: (gr.update(visible=False), None, change_msg),
                  outputs=[save_group, picked, d_status], queue=False)
     for i, pbutton in enumerate(cand_pick):
@@ -4347,13 +4411,16 @@ def _language_bar(lang):
             elem_classes=["sv-lang"],
         )
         with gr.Row(elem_classes=["sv-topnav"]):
+            # 1.4.6: dosyadan içe aktarma her ekrandan tek tıkla (Kuyruk'taki aynı pencere).
+            csv_btn = gr.Button(t("TXT / CSV yükle"), scale=0, min_width=0,
+                                elem_classes=["sv-btn", "sv-topbtn", "sv-top-csv", "sv-ic-upload"])
             queue_btn = gr.Button(t("Kuyruk"), scale=0, min_width=0,
                                   elem_classes=["sv-btn", "sv-topbtn", "sv-top-kuyruk", "is-empty"])
             settings_btn = gr.Button(t("Ayarlar"), scale=0, min_width=0,
                                      elem_classes=["sv-btn", "sv-topbtn", "sv-top-ayarlar"])
         _html(_brand(), elem_classes=["sv-brandbar"])  # DOM'da en sonda = görünümde en solda
     picker.change(None, inputs=picker, js=_switch_js())
-    return queue_btn, settings_btn
+    return csv_btn, queue_btn, settings_btn
 
 
 def _guncelleme_bildirimi(lang):
@@ -4406,7 +4473,8 @@ def _build_page(demo, lang):
     with i18n.use(lang):
         # Açılış ekranı: sabit katman (akışta yer kaplamaz); uygulama açılışı başına bir kez oynar.
         _html(_splash(), js_on_load=SPLASH_JS, elem_classes=["sv-splash-host"])
-        queue_btn, settings_btn = _language_bar(lang)
+        csv_btn, queue_btn, settings_btn = _language_bar(lang)
+        _onarim_seridi(demo, lang)
         update_note = _html("", visible=False, elem_id="sv-update-note")
         # Bildirimin yükleme olayı Ayarlar sekmesi kurulduktan sonra bağlanır (çıktıları orada).
         # Önceki oturumdan bekleyen öğe varsa (kuyruk kendiliğinden başlamaz): her sekmede görünen bant.
@@ -4442,6 +4510,8 @@ def _build_page(demo, lang):
             with gr.Tab(t("Ayarlar"), id="ayarlar", elem_id="sv-tab-ayarlar"):
                 accel_refresh, accel_out, update_check, accel_scanning, upd = _settings_tab()
 
+        # Sekmelerin dışında: pencere her sekmeden (üstteki "TXT / CSV yükle") ve Kuyruk'tan açılır.
+        queue.__dict__.update(vars(_ice_penceresi()))
         demo.load(_guncelleme_bildirimi(lang), outputs=[update_note, upd.result, upd.go], show_progress="hidden",
                   concurrency_limit=None, concurrency_id="sv-guncelleme", api_visibility="private")
         # Sağ üst girişler: görünüm değişir (sekme), Ayarlar açılınca donanım taraması (~3 sn) yapılır.
@@ -4451,7 +4521,7 @@ def _build_page(demo, lang):
             accel_scanning, outputs=accel_out[0], queue=False, show_progress="hidden").then(
             accel_refresh, outputs=accel_out, show_progress="hidden")
         settings_btn.click(guncelleme.ayar_acik_mi, outputs=update_check, queue=False, show_progress="hidden")
-        _queue_wiring(demo, lang, queue, queue_btn, banner, banner_html, banner_go, banner_show, tabs)
+        _queue_wiring(demo, lang, queue, queue_btn, banner, banner_html, banner_go, banner_show, tabs, csv_btn)
 
         info = _html(_info())
         # Model bu oturumda inmiş olabilir: sayfa her açılışta kutucuğu yeniden hesaplar (dosya denetimi, ağ yok).
@@ -4707,7 +4777,7 @@ def _fast_install_ui(lang):
     Çıktılar: durum, indir düğmesi, iptal düğmesi, kurulu değil sütunu, kurulu sütunu.
     """
     keep = gr.update()
-    blocked = _accel_block_reason()
+    blocked = _accel_block_reason(lang)
     if blocked:
         raise gr.Error(blocked)
     if not _fast_lock.acquire(blocking=False):
@@ -4767,8 +4837,10 @@ def _fast_generate_ui(text, speed, seed, want_srt, lang):
     """Hızlı Mod üretimi. Çıktılar: ses, WAV indirme, SRT dosyası, durum."""
     hide = gr.update(value=None, visible=False)
     yield None, None, hide, t("Ses üretiliyor…", lang)
-    blocked = _accel_block_reason()
+    ONARICI.bekle()
+    blocked = _accel_block_reason(lang)
     if blocked:
+        yield None, None, hide, blocked
         raise gr.Error(blocked)
     text = (text or "").strip()
     if not text:
@@ -4796,7 +4868,7 @@ def _fast_generate_ui(text, speed, seed, want_srt, lang):
     except Exception as exc:  # noqa: BLE001 — kullanıcıya tür, ayrıntı günlüğe/rapora
         with i18n.use(lang):
             entry = hata_raporu.record_error(exc, redact=[text], where="hizli_mod")
-        yield None, None, hide, t(
+        yield None, None, hide, _cozumlu_ileti(entry, lang) or t(
             "Üretim başarısız: **{neden}**. Ayrıntı: sesver_log.txt. Sorun sürerse "
             "“Hata raporu gönder” düğmesiyle bize bildirin.", lang, neden=escape(entry["reason"]))
         return
@@ -4935,12 +5007,139 @@ _accel = {"busy": False, "restart": False, "scan": None}
 _accel_lock = Lock()
 
 
-def _accel_block_reason():
+# PyTorch açılıyor mu, açılmıyorsa onarım (1.4.6; mantık onarim.py'de). Açılışta başlatılır
+# (desktop.main / __main__); başlatılmadıysa (testler) hiçbir şeyi engellemez.
+ONARICI = onarim.Onarici(gunluk=log.warning)
+
+
+def _accel_block_reason(lang=None):
+    d = ONARICI.anlik()
+    if d["durum"] == onarim.ONARILIYOR:
+        return t("Onarım sürüyor; bitene kadar ses üretilemez.", lang)
+    if d["durum"] == onarim.ONARILDI and d.get("yeniden_baslat"):
+        return t("Onarım tamamlandı. Ses üretmeden önce SesVer'i kapatıp yeniden açın.", lang)
+    if ONARICI.bozuk():
+        return t("Ses üretimi için gereken bir bileşen açılamıyor. Çözümü sayfanın üstündeki şeritte.", lang)
     if _accel["busy"]:
-        return t("Ekran kartı kurulumu sürüyor; bitene kadar ses üretilemez.")
+        return t("Ekran kartı kurulumu sürüyor; bitene kadar ses üretilemez.", lang)
     if _accel["restart"]:
-        return t("Ekran kartı ayarı değişti. Ses üretmeden önce SesVer'i kapatıp yeniden açın.")
+        return t("Ekran kartı ayarı değişti. Ses üretmeden önce SesVer'i kapatıp yeniden açın.", lang)
     return None
+
+
+VC_ADRESI = "https://aka.ms/vs/17/release/vc_redist.x64.exe"  # torch/__init__.py'nin verdiği Microsoft adresi
+_ONARIM_BASARI_SN = 120  # "Onarım tamamlandı" şeridi bu kadar görünür (yeniden başlatma gerekiyorsa kalır)
+
+
+def _gb(x):
+    return f"{x:.1f}".removesuffix(".0")
+
+
+def _onarim_neden(d, lang):
+    """Son onarımın neden bitmediği: tek cümle neden + ne yapılacağı."""
+    kod = d.get("hata")
+    if kod == "disk" and d.get("gereken") and d.get("bos") is not None:
+        return t("Yeterli disk alanı yok: {free} GB boş, en az {need} GB gerekir.", lang, free=f"{d['bos']:.1f}",
+                 need=_gb(d["gereken"])) + " " + t("Yer açıp yeniden deneyin.", lang)
+    return {
+        "disk": lambda: t("Disk doldu.", lang) + " " + t("Yer açıp yeniden deneyin.", lang),
+        "ag": lambda: t("İndirilemedi. İnternet bağlantınızı kontrol edip yeniden deneyin.", lang),
+        "dogrulama": lambda: t("İndirilen dosya doğrulanamadığı için kurulmadı. Biraz sonra yeniden deneyin.", lang),
+        "suruyor": lambda: t("Onarım başka bir SesVer penceresinde sürüyor; bitmesini bekleyin.", lang),
+        "sinanamadi": lambda: t("Kuruldu ama açıldığı görülemedi. Bilgisayarı yeniden başlatıp SesVer'i açın.", lang),
+    }.get(kod, lambda: t("Virüs tarayıcınız bir dosyayı engellemiş olabilir; karantinasına bakıp yeniden deneyin.",
+                         lang))()
+
+
+def _onarim_gorunum(lang):
+    """Onarım şeridi: (görünür mü, HTML, "Onar" görünür mü, "İşlemci sürümünü kur" görünür mü)."""
+    d = ONARICI.anlik()
+    durum = d["durum"]
+
+    def kutu(baslik, metin, sinif="", ek=""):
+        return (f'<div class="sv-onarim-ic {sinif}" role="status"><b>{escape(baslik)}</b> '
+                f"<span>{metin}</span>{ek}</div>")
+
+    if durum == onarim.ONARILIYOR:
+        bayt, toplam = d.get("bayt") or 0, d.get("toplam") or 0
+        ek = ""
+        if d.get("asama") == "indiriliyor":
+            metin = t("İndiriliyor… {done} / {total} MB", lang, done=bayt // 2 ** 20, total=toplam // 2 ** 20) \
+                if toplam else t("İndirme başlıyor…", lang)
+            yuzde = min(100, bayt * 100 // toplam) if toplam else 0
+            ek = f'<span class="sv-update-bar"><i style="width:{yuzde}%"></i></span>'
+        elif d.get("asama") == "kuruluyor":
+            metin = t("Kuruluyor…", lang)
+        else:
+            metin = t("Sınanıyor…", lang)
+        return True, kutu(t("Onarılıyor.", lang), escape(metin + " " + t("SesVer'i kapatmayın.", lang)), ek=ek), \
+            False, False
+    if durum == onarim.ONARILDI:
+        if not d.get("yeniden_baslat") and onarim.time.monotonic() - d["zaman"] > _ONARIM_BASARI_SN:
+            return False, "", False, False
+        metin = t("İşlemci sürümü kuruldu: ekran kartı kullanılmaz, üretim daha yavaş olur.", lang) + " " \
+            if d.get("islemci") else ""
+        metin += t("SesVer'i kapatıp yeniden açın.", lang) if d.get("yeniden_baslat") \
+            else t("Şimdi ses üretebilirsiniz.", lang)
+        return True, kutu(t("Onarım tamamlandı.", lang), escape(metin), "is-ok"), False, False
+    if durum == onarim.VC_EKSIK:
+        # Bağlantı metni çeviride <a>…</a> ile işaretlidir.
+        metin = t("Windows'un Visual C++ bileşeni eksik. <a>Microsoft'tan indirip kurun</a>, sonra SesVer'i kapatıp "
+                  "yeniden açın.", lang).replace("<a>", f'<a href="{VC_ADRESI}" target="_blank" rel="noopener">')
+        return True, kutu(t("Ses üretilemiyor.", lang), metin), False, False
+    if durum != onarim.BOZUK:
+        return False, "", False, False
+    if d.get("yeniden_ac"):
+        return True, kutu(t("Ses üretilemiyor.", lang), escape(t(
+            "Gerekli dosyaların bir bölümü eksik ya da bozuk. SesVer'i kapatıp yeniden açın, sonra burada Onar'a "
+            "basın.", lang))), False, False
+    if not d.get("hata"):
+        return True, kutu(t("Ses üretilemiyor.", lang), escape(t(
+            "Gerekli dosyaların bir bölümü eksik ya da bozuk; neden virüs tarayıcısı olabilir. Onar, yaklaşık {gb} GB "
+            "indirip düzeltir.", lang,
+            gb=_gb(d["indirme"])))), True, False
+    metin = _onarim_neden(d, lang)
+    if d.get("islemci_sun"):
+        metin += " " + t("Ya da işlemci sürümünü kurun (yaklaşık {gb} GB indirme): çalışır, daha yavaş üretir.", lang,
+                         gb=_gb(onarim.BOYUT[onarim.CPU][0]))
+    return True, kutu(t("Onarım tamamlanamadı.", lang), escape(metin), "is-err"), d["hata"] != "suruyor", \
+        bool(d.get("islemci_sun"))
+
+
+def _onarim_seridi(demo, lang):
+    """Her sekmenin (Ayarlar dahil) üstünde görünen tek onarım yeri. Sağlam kurulumda hiç görünmez."""
+    with gr.Row(visible=False, elem_classes=["sv-qbanner", "sv-onarim"]) as serit:
+        metin = _html("")
+        onar = gr.Button(t("Onar"), size="sm", scale=0, elem_classes=["sv-btn", "sv-mini", "sv-mini-dark"])
+        islemci = gr.Button(t("İşlemci sürümünü kur"), size="sm", scale=0, visible=False,
+                            elem_classes=["sv-btn", "sv-mini"])
+    seen = gr.State("")
+    cikti = [serit, metin, onar, islemci, seen]
+    quiet = dict(queue=False, show_progress="hidden", api_visibility="private")
+
+    def ciz(son=None):
+        g = _onarim_gorunum(lang)
+        anahtar = repr(g)
+        if anahtar == son or (not son and not g[0]):
+            return tuple(gr.update() for _ in cikti)
+        return (gr.update(visible=g[0]), g[1], gr.update(visible=g[2]), gr.update(visible=g[3]), anahtar)
+
+    def basla(cpu):
+        def calis():
+            if _accel["busy"] or _fast_lock.locked():
+                gr.Warning(t("Başka bir kurulum sürüyor; bitince yeniden deneyin.", lang))
+            else:
+                ONARICI.onar(islemci=cpu)
+            return ciz()
+        return calis
+
+    gr.Timer(1.5).tick(ciz, inputs=seen, outputs=cikti, **quiet)
+    demo.load(ciz, outputs=cikti, **quiet)
+    # gr.Warning yalnız kuyruktaki olaylarda görünür; kendi sınırsız havuzunda (üretimi beklemez).
+    ortak = dict(show_progress="hidden", concurrency_limit=None, concurrency_id="sv-onarim", api_visibility="private",
+                 trigger_mode="once")
+    onar.click(basla(False), outputs=cikti, **ortak)
+    islemci.click(basla(True), outputs=cikti, **ortak)
 
 
 def _accel_scan(force=False):
@@ -5035,7 +5234,19 @@ def _accel_refresh(force=False):
     """Sekme açılınca/“Yeniden tara”: durum, düğmeler ve gereksinim notu."""
     if _accel["busy"]:
         return (gr.update(), gr.update(), gr.update(), gr.update())
+
+    def onarimda():
+        """Bozuk/onarılıyor: kurulum düğmeleri gizlenir (tek eylem üstteki şeritte)."""
+        _accel["scan"] = None  # onarımdan sonra yeniden taransın
+        gizle = gr.update(visible=False)
+        return _accel_block_reason(), gizle, gizle, gizle
+
+    ONARICI.bekle()
+    if ONARICI.bozuk() or ONARICI.suruyor():
+        return onarimda()
     scan = _accel_scan(force)
+    if (scan[1] or {}).get("error") and ONARICI.denetle_simdi():
+        return onarimda()
     return (_accel_status_md(scan), gr.update(visible=_accel_can_install(scan), interactive=True),
             gr.update(visible=_accel_can_rollback(scan), interactive=True), _accel_need_md(scan))
 
@@ -5049,6 +5260,8 @@ def _accel_install_ui(target):
     if not _accel_lock.acquire(blocking=False):
         raise gr.Error(t("Kurulum zaten sürüyor."))
     try:
+        if ONARICI.bozuk() or ONARICI.suruyor():
+            raise gr.Error(_accel_block_reason())
         if not _model_lock.acquire(blocking=False):
             raise gr.Error(t("Şu an ses üretiliyor; bitmesini bekleyip tekrar deneyin."))
         _model_lock.release()
@@ -5112,6 +5325,7 @@ def _accel_install_ui(target):
         if code != 0:
             log.warning("Hızlandırma kurulumu başarısız (çıkış kodu %s)", code)
             if hiz.build_of(hiz.probe_torch()) is None:
+                ONARICI.yeniden_denetle()  # bozuk kaldıysa üstte "Onar" şeridi çıkar
                 # pip normalde geri alır; alamadıysa (ör. disk doldu) bunu saklamıyoruz.
                 msg = t("❌ Kurulum başarısız oldu (çıkış kodu {code}) ve PyTorch şu an okunamıyor. İnternet "
                         "bağlantısını ve disk alanını kontrol edip kurulumu tekrarlayın; ayrıntılar günlükte.",
@@ -5303,7 +5517,7 @@ def _guncelle_ui(lang, onayli=False):
         if not guncelleme_kur.guncellenebilir():
             yield cikti(go=gizle, kap=gizle)
             return
-        if _accel["busy"]:
+        if _accel["busy"] or ONARICI.suruyor():
             yield hata("mesgul")
             return
         engel = _guncelleme_engeli()
@@ -5540,6 +5754,9 @@ def _kuyruk_parca_uret(istek, hedef):
     # uyarısı, ilerleme çıktısı ya da traceback sesver_log.txt'ye metni yazamaz. Önceki oturumdan
     # kalan (kuyruk.json'dan yüklenen) öğeler de bu yoldan geçer (siberguvenlik 1.3.0 bulgu A).
     hata_raporu.remember_private(istek.get("metin"), istek.get("ref_metin"))
+    ONARICI.bekle()
+    if ONARICI.bozuk():
+        raise KuyrukUretimHatasi("torch")
     reference, instruction, prompt_text, steps, kip = _kuyruk_istek_ayarlari(istek)
     if reference:
         try:
@@ -5576,6 +5793,8 @@ def _kuyruk_siniflandir(exc, oge):
     global _kuyruk_hata_sayisi
     entry = hata_raporu.record_error(exc, redact=[oge.get("metin"), oge.get("ref_metin")], where="kuyruk")
     _kuyruk_hata_sayisi += 1
+    if entry["code"] == "torch":
+        ONARICI.yeniden_denetle()  # arka planda; sonraki öğe sonucu bekler (_kuyruk_parca_uret)
     return getattr(exc, "kod", None) or entry["code"]
 
 
@@ -5728,6 +5947,7 @@ def kuyruk_baslat_durdur_ui():
         k.durdur()
         gr.Info(t("Şu anki parça bitince kuyruk duracak. Kalan öğeler kaybolmaz."))
         return
+    ONARICI.bekle()
     blocked = _accel_block_reason()
     if blocked:
         gr.Warning(blocked)
@@ -5830,9 +6050,8 @@ def _voice_choices():
     return [("🎲 " + t("Rastgele ses"), RANDOM_VOICE)] + [(_voice_name(v), v["id"]) for v in vlib.list_voices()]
 
 
-def _queue_tab(lang, lib):
-    """Kuyruk görünümü (taslak A): solda geniş liste, sağda şu an / kuyruğa ekle / gece boyunca.
-    İçe aktarma önizlemesi (taslak D) aynı görünümde açılan kart. Olaylar _queue_wiring'de."""
+def _ice_penceresi():
+    """Dosyadan içe aktarma penceresi (taslak D). Tek pencere, iki giriş: üst çubuk ve Kuyruk."""
     # 1.4.4: içe aktarma önizlemesi (onaylamadan hiçbir şey eklenmez) açılır pencerede; liste arkada kalır.
     with gr.Column(visible=False, elem_classes=["sv-modal"]) as ice_col:
         with gr.Column(elem_classes=["sv-modal-box", "sv-modal-wide", "sv-import"]):
@@ -5863,7 +6082,14 @@ def _queue_tab(lang, lib):
                                        elem_classes=["sv-btn", "sv-btn-queue", "sv-no-ic", "sv-modal-cancel"])
                 ice_add = gr.Button(t("Kuyruğa ekle"), variant="primary", interactive=False, scale=0, min_width=200,
                                     elem_classes=["sv-btn", "sv-btn-primary", "sv-ic-plus"])
+    return SimpleNamespace(ice_col=ice_col, ice_close=ice_close, ice_file=ice_file, ice_voice=ice_voice,
+                           ice_emotion=ice_emotion, ice_quality=ice_quality, ice_mode=ice_mode, ice_view=ice_view,
+                           ice_cancel=ice_cancel, ice_add=ice_add)
 
+
+def _queue_tab(lang, lib):
+    """Kuyruk görünümü (taslak A): solda geniş liste, sağda şu an / kuyruğa ekle / gece boyunca.
+    Olaylar _queue_wiring'de; içe aktarma penceresi _ice_penceresi'nde."""
     with gr.Row(equal_height=False, elem_classes=["sv-grid"]) as main_grid:
         with gr.Column(scale=7, min_width=340, elem_classes=["sv-frame"]):
             _frame_bar([f"{_svg(_IC_QUEUE)}{t('Üretim kuyruğu')}", t("Sırayla, tek tek")])
@@ -5905,16 +6131,14 @@ def _queue_tab(lang, lib):
                                                   "üretilmiş ses dosyaları klasörde kalır."))
     confirm_row, confirm_yes, confirm_no = bosalt.kap, bosalt.yes, bosalt.no
     return SimpleNamespace(
-        ice_col=ice_col, ice_close=ice_close, ice_file=ice_file, ice_voice=ice_voice,
-        ice_emotion=ice_emotion, ice_quality=ice_quality, ice_mode=ice_mode, ice_view=ice_view,
-        ice_cancel=ice_cancel, ice_add=ice_add, main_grid=main_grid,
+        main_grid=main_grid,
         listing=listing, confirm_row=confirm_row, confirm_yes=confirm_yes,
         confirm_no=confirm_no, clear_all=clear_all, clear_done=clear_done, main=main, now=now,
         player_col=player_col, player=player, import_btn=import_btn, night=night, folder_btn=folder_btn,
         lib=lib)
 
 
-def _queue_wiring(demo, lang, q, queue_btn, banner, banner_html, banner_go, banner_show, tabs):
+def _queue_wiring(demo, lang, q, queue_btn, banner, banner_html, banner_go, banner_show, tabs, csv_btn):
     """Kuyruk görünümünün olayları: 2 sn'lik yoklama (yalnız değişince yeniden çizer), liste
     düğmeleri, başlat/durdur, temizleme, içe aktarma ve sağ üstteki durum (\"Kuyruk 3/10\")."""
     view = [queue_btn, banner, banner_html, q.listing, q.now, q.night, q.main, q.clear_done, q.clear_all,
@@ -6004,7 +6228,8 @@ def _queue_wiring(demo, lang, q, queue_btn, banner, banner_html, banner_go, bann
                 gr.update(value=t("Kuyruğa ekle", lang), interactive=False))
 
     close_outputs = [q.ice_col, q.main_grid, q.ice_file, q.ice_view, q.ice_add]
-    q.import_btn.click(ice_open, inputs=q.lib.selected, outputs=[q.ice_col, q.main_grid, q.ice_voice], **quiet)
+    for giris in (q.import_btn, csv_btn):
+        giris.click(ice_open, inputs=q.lib.selected, outputs=[q.ice_col, q.main_grid, q.ice_voice], **quiet)
     q.ice_close.click(ice_close, outputs=close_outputs, **quiet)
     q.ice_cancel.click(ice_close, outputs=close_outputs, **quiet)
     preview = _in_lang(ice_onizle_ui, lang)
@@ -6015,9 +6240,10 @@ def _queue_wiring(demo, lang, q, queue_btn, banner, banner_html, banner_go, bann
         with i18n.use(lang):
             n = ice_ekle_ui(*values)
             gr.Info(t("{n} öğe kuyruğa eklendi.", n=n))
-        return (*ice_close(), *full())
+        # Hangi ekrandan açılmış olursa olsun: eklenenler ve Başlat görünsün.
+        return (*ice_close(), *full(), gr.Tabs(selected="kuyruk"))
 
-    q.ice_add.click(ice_add, inputs=ice_inputs, outputs=[*close_outputs, *view, seen], **act)
+    q.ice_add.click(ice_add, inputs=ice_inputs, outputs=[*close_outputs, *view, seen, tabs], **act)
 
 
 def _setup_logging():
@@ -6066,6 +6292,7 @@ if __name__ == "__main__":
           f"http://127.0.0.1:{_port}/{_page}", flush=True)
     # Port doluysa (OSError) 7860..7864 sırayla denenir — yokla-sonra-kullan yarışı yok.
     guncelleme.baslat()  # "Yeni sürüm var" kontrolü arka planda; arayüz beklemez
+    ONARICI.baslat()  # PyTorch açılıyor mu (ayrı süreçte, arka planda)
     launch_with_port_retry(
         build_app(), _port,
         server_name="127.0.0.1",

@@ -78,6 +78,8 @@ def hata_metni(kod, tur=None):
         "ram": t("bellek (RAM) yetersiz"),
         "disk": t("disk alanı yetersiz"),
         "download": t("model indirilemedi (internet bağlantısını kontrol edin)"),
+        "torch": t("ses üretim bileşeni açılamıyor"),
+        "model": t("inmiş ses modeli dosyası okunamıyor"),
         "ref_okunamadi": t("referans ses okunamadı (dosya silinmiş ya da bozuk)"),
     }
     if kod in metinler:
@@ -305,7 +307,7 @@ def duraklatma_metni(d):
         return t("Durduruldu. Kalan öğeler bekliyor; “Devam et” ile kaldığı yerden sürer.")
     if neden == "yeniden_acilis":
         return t("Önceki oturumdan kalan öğeler var. Kuyruk kendiliğinden başlamaz; “Devam et” ile sürer.")
-    if neden in ("download", "disk"):
+    if neden in kq.SISTEMIK_KODLAR:
         return t("Art arda iki öğe aynı nedenle üretilemedi: {neden}. Kuyruk duraklatıldı, öğeler kaybolmadı; "
                  "sorunu giderip “Devam et”e basın.", neden=hata_metni(neden))
     if neden == "blok":

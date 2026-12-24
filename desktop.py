@@ -488,6 +488,7 @@ def main():
     app._setup_logging()
     # "Yeni sürüm var" kontrolü arka plan thread'inde; açılışı bekletmez (bkz. guncelleme.py).
     app.guncelleme.baslat()
+    app.ONARICI.baslat()  # PyTorch açılıyor mu? Ayrı süreçte, arka planda (bkz. onarim.py)
     server = Server(_pick_port())
     server.start()
     print(f"SesVer başlatılıyor ({server.url})...", flush=True)
@@ -520,7 +521,8 @@ def main():
 
 def _gecici_kapat():
     """os._exit atexit'i çalıştırmaz: mikrofon kayıtları ve yüklemelerin geçici oturum klasörü
-    (gecici.py) burada açıkça silinir. Hata kapanışı engellemez."""
+    (gecici.py) burada açıkça silinir. Hata kapanışı engellemez. Süren onarımın pip'i de durdurulur."""
+    app.onarim.durdur()
     try:
         if app.gecici.kapat():
             print("Geçici kayıt ve yükleme dosyaları silindi.", flush=True)
