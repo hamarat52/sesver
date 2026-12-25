@@ -138,6 +138,9 @@ class EngelTests(unittest.TestCase):
         self.assertIn("models--openbmb--VoxCPM2", ileti)
         self.assertNotIn("internet", ileti)
         self.assertIsNone(app._cozumlu_ileti({"code": "download", "reason": "x"}))
+        # N14: huggingface_hub okunamasa da yalnız SesVer'in model klasörü gösterilir, ortak önbellek değil.
+        with patch.dict(sys.modules, {"huggingface_hub.constants": None}):
+            self.assertTrue(app._model_klasoru().endswith("models--openbmb--VoxCPM2"))
 
 
 class SayfaTests(unittest.TestCase):

@@ -91,8 +91,10 @@ class PrivacyPolicyTests(unittest.TestCase):
         listed = set(re.findall(r"`([a-z0-9-]+(?:\.[a-z0-9-]+)+)`", servers))
         self.assertGreaterEqual(len(listed), 6)
         code = _code_hosts()
-        # files.pythonhosted.org: pip'in PyPI dosya sunucusu (kodda adres olarak geçmez, pip seçer).
-        self.assertEqual(sorted(h for h in listed if h not in code and h != "files.pythonhosted.org"), [])
+        # Dizinlerin verdiği dosya sunucuları (kodda adres olarak geçmez, pip dizinden okur): PyPI'ninki ve
+        # download.pytorch.org'un Windows paketleri için verdiği (2026-12-25'te dizin sayfalarında görüldü).
+        dosya = {"files.pythonhosted.org", "download-r2.pytorch.org"}
+        self.assertEqual(sorted(h for h in listed if h not in code and h not in dosya), [])
 
     def test_situations_and_controls_match_code(self):
         policy = _section("Privacy policy")
@@ -259,8 +261,12 @@ class InstallerSummaryTests(unittest.TestCase):
         self.assertIn('"%PYEXE%" onarim.py --onar %CUDA_ETIKET%', duzelt)  # kilitli indirme: onarim.kilit_yolu
         self.assertIn("--index-url https://download.pytorch.org/whl/cu130",
                       (ROOT / "kilit" / "torch-cu130.txt").read_text(encoding="utf-8"))
-        self.assertIn("at most twice more at start if the installed PyTorch cannot use the card | `download.pytorch.org`",
+        self.assertIn("at most twice more at start if the installed PyTorch cannot use the card | "
+                      "`download.pytorch.org`, `download-r2.pytorch.org`",
                       policy)
+        for satir in policy.splitlines():  # dizin ilk addan, Windows paketleri ikincisinden gelir
+            if satir.startswith("|") and "`download.pytorch.org`" in satir:
+                self.assertIn("`download-r2.pytorch.org`", satir)
         self.assertIn("When you click **Onar** (Repair)", policy)
         self.assertIn("**Onar**'a basınca", policy)
 

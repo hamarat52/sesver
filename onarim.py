@@ -198,8 +198,10 @@ def denetle(zorla=False, site=None, onek=None, yoklayici=yokla):
     if (onek / GECICI_AD).is_dir():
         try:
             with _tek_onarim(onek):
-                yarimi_geri_al(site, onek)
+                bekleyen = yarimi_geri_al(site, onek, yoklayici=yoklayici)
                 artiklari_temizle(site, onek)
+            if bekleyen == "sinanamadi":  # az önce sınandı; aynı açılışta ikinci kez beklenmesin
+                return BILINMIYOR, bekleyen
         except OnarimHatasi:
             pass  # başka bir pencerede onarım sürüyor ya da klasör yazılamıyor
     simdi = imza(site)
@@ -287,13 +289,19 @@ def _sil(yol):
 
 def artiklari_temizle(site=None, onek=None):
     """Yarıda kesilen kurulumların bıraktığı gigabaytlar: pip'in kenara aldığı ``~orch`` klasörleri
-    (yalnız torch paketlerininki) ve onarımın kendi geçici klasörü."""
+    (yalnız torch paketlerininki) ve onarımın kendi geçici klasörü (geri konmayı bekleyen yedek hariç)."""
     site, onek = Path(site or site_dizini()), Path(onek or _onek())
     for yol in site.glob("~*"):
         m = _ARTIK.match(yol.name)
         if m and any(ad != m.group(1) and ad.endswith(m.group(1)) for ad in _PAKETLER):
             _sil(yol)
-    _sil(onek / GECICI_AD)
+    gecici = onek / GECICI_AD
+    if not _yedek(onek):
+        _sil(gecici)
+        return
+    for yol in gecici.iterdir():
+        if yol.name != "eski":
+            _sil(yol)
 
 
 def _tam_kurulu(site, ad):
@@ -309,24 +317,59 @@ def _kurulu_derleme(site=None):
     return (kayitli_surum(site) or "").partition("+")[2] or CPU
 
 
-def yarimi_geri_al(site, onek, bekle=1.0):
-    """Taşıma ya da kurulum sırasında süreç öldüyse eski torch'u (sürüm kaydıyla) geri koyar; yeni
-    kopya tamamsa dokunmaz. Çağıran ``_tek_onarim`` kilidini tutar."""
-    site, eski = Path(site), Path(onek) / GECICI_AD / "eski"
-    yedek = sorted(eski.iterdir()) if eski.is_dir() else []
-    if not yedek or all(_tam_kurulu(site, ad) for ad in _KAYITLAR):
-        return False
-    for ad in _KAYITLAR:
-        kayitlar = [y for y in yedek if y.name.startswith(f"{ad}-")]
-        for d in site.glob(f"{ad}-*.dist-info") if kayitlar else ():
-            _sil(d)  # yarım yeni sürümün kaydı eskisiyle yan yana kalmasın
-    for yol in yedek:
+def _yedek(onek):
+    """Kenara alınmış eski torch'un parçaları; sürüm kayıtları en sonda (bkz. _geri_koy)."""
+    eski = Path(onek) / GECICI_AD / "eski"
+    return sorted(eski.iterdir(), key=lambda y: (y.name.endswith(".dist-info"), y.name)) if eski.is_dir() else []
+
+
+def _geri_koy(site, onek, bekle):
+    """Yedeği geri taşır; taşınamayan parça varsa False. İlk engelde durur ve kayıtlar en son gelir:
+    yedekte parça kaldıkça kurulum "tam" görünmez (_tam_kurulu), sonraki açılış kaldığı yerden sürdürür."""
+    for yol in _yedek(onek):
         _sil(site / yol.name)
         try:
             _tasi(yol, site / yol.name, bekle=bekle)
         except OSError:
-            pass
+            return False
     return True
+
+
+def _yedegi_at(onek):
+    """Yeni sürüm açıldı, eskisi gerekmiyor. Önce adı değişir: yarım silinen kopya yedek sanılmasın."""
+    cop = Path(onek) / GECICI_AD / "cop"
+    _sil(cop)
+    try:
+        os.rename(cop.with_name("eski"), cop)
+    except OSError:
+        return  # sonraki açılış yeniden dener
+    _sil(cop)
+
+
+def yarimi_geri_al(site, onek, bekle=1.0, yoklayici=yokla):
+    """Yarıda kalmış ya da geri alınamamış onarımı toparlar. Çağıran ``_tek_onarim`` kilidini tutar.
+
+    Yeni kopya tamsa ve açılıyorsa yedek atılır; yoksa eski torch (sürüm kaydıyla) geri konur. Yedek
+    beklemede kaldıysa nedenini döner: "kilitli" (taşınamadı) ya da "sinanamadi" (yeni kopyanın
+    açılıp açılmadığı belli olmadı). Bitmişse None."""
+    site = Path(site)
+    yedek = _yedek(onek)
+    if not yedek:
+        return None
+    if all(_tam_kurulu(site, ad) for ad in _KAYITLAR):
+        sonuc = yoklayici()[0]
+        if sonuc == SAGLAM:
+            _damga_yaz(onek, imza(site))
+            _yedegi_at(onek)
+            return None
+        if sonuc not in (BOZUK, VC_EKSIK):
+            return "sinanamadi"
+        torch_kaldir(site)
+    for ad in _KAYITLAR:
+        kayitlar = [y for y in yedek if y.name.startswith(f"{ad}-")]
+        for d in site.glob(f"{ad}-*.dist-info") if kayitlar else ():
+            _sil(d)  # yarım yeni sürümün kaydı eskisiyle yan yana kalmasın
+    return None if _geri_koy(site, onek, bekle) else "kilitli"
 
 
 def _tasi(kaynak, hedef, deneme=5, bekle=1.0):
@@ -438,8 +481,10 @@ def onar(etiket, bildir=lambda **k: None, site=None, onek=None, yoklayici=yokla,
     if dll_kilitli(site):
         raise OnarimHatasi("kilitli")
     with _tek_onarim(onek):
-        yarimi_geri_al(site, onek, bekle)
+        bekleyen = yarimi_geri_al(site, onek, bekle, yoklayici)
         artiklari_temizle(site, onek)
+        if bekleyen:  # yedeğin üstüne yeni onarım başlatılmaz
+            raise OnarimHatasi(bekleyen, "eski")
         yer_denetle(etiket, site, bos_gb)
         return _onar(etiket, kilit, bildir, site, onek, yoklayici, bekle)
 
@@ -460,21 +505,11 @@ def _onar(etiket, kilit, bildir, site, onek, yoklayici, bekle):
         _pip(["download", "-r", str(kilit), "-d", str(indir), *_ilerleme_bayragi()], gecici, ilerleme)
 
         bildir(asama="kuruluyor")
-        tasinan = []
-
-        def geri_koy():
-            for yol in tasinan:
-                try:
-                    _tasi(eski / yol.name, yol, bekle=bekle)
-                except OSError:
-                    pass
-
         try:
-            for yol in _torch_yollari(site):
+            for yol in reversed(_torch_yollari(site)):  # önce sürüm kayıtları (bkz. _geri_koy)
                 _tasi(yol, eski / yol.name, bekle=bekle)
-                tasinan.append(yol)
         except OSError as exc:  # dosya tutuluyor: taşınanlar geri, taşınmayanlara dokunulmadı
-            geri_koy()
+            _geri_koy(site, onek, bekle)
             raise OnarimHatasi("kilitli", f"{type(exc).__name__}: {exc}") from exc
         try:
             _pip(["install", "--no-index", "--find-links", str(indir), "--force-reinstall",
@@ -488,17 +523,17 @@ def _onar(etiket, kilit, bildir, site, onek, yoklayici, bekle):
         except OnarimHatasi:
             # Yeni kopya silinir, eskisi (sürüm kaydıyla) geri konur: çalışan bir CPU sürümünün üstüne
             # açılmayan bir ekran kartı sürümü bırakılmaz; bozuksa da ne indirileceği bilinir.
-            if tasinan:
+            if _yedek(onek):
                 torch_kaldir(site)
-                geri_koy()
+                _geri_koy(site, onek, bekle)
             raise
         if sonuc != SAGLAM:  # bellek/zaman aşımı: kurulum tamam ama açıldığı görülmedi
             raise OnarimHatasi("sinanamadi", f"{sonuc}: {ayrinti}")
+        _yedegi_at(onek)
         return ayrinti
     finally:
-        # Eski torch geri konamadıysa (dosya tutuluyor) silinmez; sonraki açılış yeniden dener.
-        if _torch_yollari(site) or not _torch_yollari(eski):
-            _sil(gecici)
+        # Eski torch geri konamadıysa (dosya tutuluyor) yedeği silinmez; sonraki açılış yeniden dener.
+        artiklari_temizle(site, onek)
 
 
 def islemciye_gecildi(onek=None):
@@ -661,7 +696,7 @@ def _cli_onar(etiketler):
                 _yaz(f"[UYARI] PyTorch kurulamadi: {exc}")
             if denetle()[0] in (SAGLAM, BELLEK, BILINMIYOR):  # önceki kurulum geri kondu ve açılıyor
                 _yaz("Onceki PyTorch yerinde.")
-                return CIKIS_YER_YOK if exc.kod == "disk" else CIKIS_ESKISI_DURUYOR
+                return CIKIS_YER_YOK if exc.gereken else CIKIS_ESKISI_DURUYOR
             continue
         if etiket == CPU and etiketler[0] != CPU:
             islemciye_gecildi()
@@ -671,7 +706,7 @@ def _cli_onar(etiketler):
 
 
 def _cli(argv=None):
-    """Çıkış kodları: 0 torch açılıyor (ya da bilinmiyor), 3 yer yok (önceki kurulum yerinde),
+    """Çıkış kodları: 0 torch açılıyor (ya da bilinmiyor), 3 yer yok, indirme başlamadı (önceki kurulum yerinde),
     4 torch açılmıyor, 5 kurulamadı ama önceki kurulum yerinde.
 
     --dogrula: 0/4. --onar: açılmıyorsa onarır, ekran kartı sürümü olmazsa işlemci sürümü; 0/4.

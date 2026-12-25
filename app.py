@@ -260,11 +260,12 @@ def _reload_model_cpu():
 
 def _model_klasoru():
     """İnmiş ses modelinin Hugging Face önbelleğindeki klasörü (kullanıcıya gösterilir)."""
+    ad = "models--" + MODEL_ID.replace("/", "--")  # ortak önbelleğin kendisi asla gösterilmez
     try:
         from huggingface_hub.constants import HF_HUB_CACHE
-        return str(Path(HF_HUB_CACHE) / ("models--" + MODEL_ID.replace("/", "--")))
+        return str(Path(HF_HUB_CACHE) / ad)
     except Exception:  # noqa: BLE001: yalnız ileti için
-        return "~/.cache/huggingface/hub"
+        return f"~/.cache/huggingface/hub/{ad}"
 
 
 def _cozumlu_ileti(entry, lang=None):

@@ -271,6 +271,125 @@ class OnarTests(_Ortam):
         self.assertEqual(self.agac(), once)
         self.assertFalse((self.onek / onarim.GECICI_AD).exists())
 
+    def yedek(self):
+        return sorted(p.name for p in (self.onek / onarim.GECICI_AD / "eski").glob("*"))
+
+    @contextlib.contextmanager
+    def geri_konamaz(self, *adlar):
+        """Virüs tarayıcısı: yedekteki parça (ad verilmezse hiçbiri) geri taşınamıyor."""
+        asil = os.rename
+
+        def rename(a, b):
+            if Path(a).parent.name == "eski" and Path(b).parent == self.site and (not adlar or Path(a).name in adlar):
+                raise PermissionError(13, "in use")
+            asil(a, b)
+        with mock.patch.object(onarim.os, "rename", rename), mock.patch.object(onarim.time, "sleep"):
+            yield
+
+    def acilis(self, yoklayici=None):
+        return onarim.denetle(site=self.site, onek=self.onek, yoklayici=yoklayici or self.yokla)[0]
+
+    def eski_geri_geldi(self, once):
+        self.assertEqual(self.acilis(), onarim.SAGLAM)
+        self.assertEqual(self.agac(), once)
+        self.assertFalse((self.onek / onarim.GECICI_AD).exists())
+
+    def test_torch_geri_tasinamazsa_yedek_silinmez(self):
+        """N10a: kart sürümü açılmadı, yalnız `torch` klasörü geri taşınamıyor."""
+        self.kur(self.cpu, self.audio)
+        once = self.agac()
+        with self.geri_konamaz("torch"):
+            with self.assertRaises(onarim.OnarimHatasi) as ctx:
+                self.onar("cu126", yoklayici=lambda: (onarim.BOZUK, "OSError: x"))
+            self.assertEqual(ctx.exception.kod, "acilmiyor")
+            self.assertIn("torch", self.yedek())
+            self.assertEqual(onarim.kayitli_surum(self.site, self.onek), "2.0")
+            # Engel sürerken yeni onarım: indirme başlamaz, yedeğe dokunulmaz.
+            with mock.patch.object(onarim, "_pip", side_effect=AssertionError("indirme başladı")), \
+                    self.assertRaises(onarim.OnarimHatasi) as ctx:
+                self.onar("cu126")
+            self.assertEqual(ctx.exception.kod, "kilitli")
+            self.assertEqual(self.acilis(), onarim.BOZUK)
+            self.assertIn("torch", self.yedek())
+        self.eski_geri_geldi(once)
+
+    def test_acilista_hicbir_sey_tasinamazsa_yedek_silinmez(self):
+        """N10b: onarım ortasında kapanan SesVer; sonraki açılışta bütün taşımalar engelli."""
+        self.kur(self.cpu, self.audio)
+        once = self.agac()
+        eski = self.onek / onarim.GECICI_AD / "eski"
+        eski.mkdir(parents=True)
+        for yol in onarim._torch_yollari(self.site):
+            os.rename(yol, eski / yol.name)
+        hepsi = self.yedek()
+        with self.geri_konamaz():
+            self.assertEqual(self.acilis(), onarim.BOZUK)
+            self.assertEqual(self.yedek(), hepsi)
+            self.assertEqual(onarim.kayitli_surum(self.site, self.onek), "2.0")
+        self.eski_geri_geldi(once)
+
+    def test_hangi_parca_takilirsa_takilsin_sonra_geri_gelir(self):
+        """N10: klasörlerin ve sürüm kayıtlarının her biri; kurulum hatasında ve yarım kalan taşımada."""
+        def pip(args, *a, **k):
+            if args[0] == "install":  # tamamlanmış ama açılmayan yeni kopya
+                for ad in ("torch", "torchaudio"):
+                    (self.site / ad).mkdir()
+                    kayit = self.site / f"{ad}-9.0.dist-info"
+                    kayit.mkdir()
+                    (kayit / "RECORD").write_text("")
+        self.kur(self.cpu, self.audio)
+        for ad in ("torchgen", "functorch"):
+            (self.site / ad).mkdir()
+            (self.site / ad / "__init__.py").write_text("")
+        once = self.agac()
+        adlar = [y.name for y in onarim._torch_yollari(self.site)]
+        self.assertEqual(len(adlar), 6)
+        asil = onarim._tasi
+        for takilan in adlar:
+            for alinamayan in (None, *adlar):  # None: hepsi kenara alındı, kurulum olmadı
+                def tasi(a, b, **k):
+                    if Path(b).parent.name == "eski" and Path(a).name == alinamayan:
+                        raise PermissionError(13, "in use")
+                    asil(a, b, **k)
+                with self.subTest(takilan=takilan, alinamayan=alinamayan):
+                    with self.geri_konamaz(takilan), mock.patch.object(onarim, "_pip", side_effect=pip), \
+                            mock.patch.object(onarim, "_tasi", tasi), self.assertRaises(onarim.OnarimHatasi):
+                        self.onar("cu126", yoklayici=lambda: (onarim.BOZUK, "OSError: x"))
+                    self.acilis(lambda: (onarim.SAGLAM, "2.0"))
+                    self.assertEqual(self.agac(), once)
+                    self.assertFalse((self.onek / onarim.GECICI_AD).exists())
+
+    def test_acilmayan_yeni_kopya_silinemezse_de_yedek_durur(self):
+        self.kur(self.cpu, self.audio)
+        once = self.agac()
+        asil = onarim._sil
+        with mock.patch.object(onarim, "_sil", lambda y: None if y.parent == self.site else asil(y)), \
+                mock.patch.object(onarim.time, "sleep"), self.assertRaises(onarim.OnarimHatasi):
+            self.onar("cu126", yoklayici=lambda: (onarim.BOZUK, "OSError: x"))
+        self.assertIn("torch", self.yedek())
+        self.assertEqual(self.acilis(lambda: (onarim.BOZUK, "x")), onarim.BOZUK)
+        self.eski_geri_geldi(once)
+
+    def test_acildigi_gorulmeyen_yeni_surumde_yedek_sonuc_belli_olana_dek_durur(self):
+        for sonuc in (onarim.SAGLAM, onarim.BOZUK):
+            with self.subTest(sonuc):
+                onarim.torch_kaldir(self.site)
+                self.kur(self.cpu, self.audio)
+                once = self.agac()
+                with self.assertRaises(onarim.OnarimHatasi) as ctx:
+                    self.onar("cu126", yoklayici=lambda: (onarim.BILINMIYOR, "x"))
+                self.assertEqual(ctx.exception.kod, "sinanamadi")
+                self.assertFalse((self.onek / onarim.GECICI_AD / "indir").exists())
+                self.assertEqual(self.acilis(lambda: (onarim.BILINMIYOR, "x")), onarim.BILINMIYOR)
+                self.assertIn("torch", self.yedek())
+                if sonuc == onarim.BOZUK:
+                    (self.site / "torch/lib/c10.dll").unlink()
+                    self.eski_geri_geldi(once)
+                else:
+                    self.assertEqual(self.acilis(), onarim.SAGLAM)
+                    self.assertEqual(onarim.kayitli_surum(self.site, self.onek), "2.0+cu126")
+                    self.assertFalse((self.onek / onarim.GECICI_AD).exists(), "yedek diskte kalmamalı")
+
     def test_ikinci_pencere_suren_onarima_dokunmaz(self):
         self.kur(self.cpu, self.audio)
         gecici = self.onek / onarim.GECICI_AD / "indir"
@@ -365,8 +484,9 @@ class CliTests(_Ortam):
         self.assertTrue((self.onek / onarim.GPU_ISARET_AD).is_file())
 
     def test_kart_duzeltmesi_calisan_surumu_bozmaz(self):
-        for kod_, cikis in (("disk", 3), ("ag", 5)):
-            hata = onarim.OnarimHatasi(kod_, gereken=7.0, bos=3.0)
+        # N11: 3 yalnız indirme hiç başlamadıysa; disk indirirken dolduysa başarısız denemedir.
+        for hata, cikis in ((onarim.OnarimHatasi("disk", gereken=7.0, bos=3.0), 3),
+                            (onarim.OnarimHatasi("disk", "No space left on device"), 5), (onarim.OnarimHatasi("ag"), 5)):
             with mock.patch.object(onarim, "onar", side_effect=hata) as m:
                 self.assertEqual(self.cli("--onar", "cu126", sonuc=onarim.SAGLAM)[0], cikis)
             self.assertEqual(m.call_count, 1)  # çalışan CPU sürümü varken yeniden indirilmez
